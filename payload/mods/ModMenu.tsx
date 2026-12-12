@@ -13,7 +13,6 @@ import {BackupTools} from './BackupTools';
 import {PluralKitSettings} from './PluralKitSettings';
 import {CloudModSettings} from './CloudModSettings';
 import {ModSupport} from './ModSupport';
-import {CustomMods} from './CustomMods';
 import {extraCustomization, useExtraCustomization} from './extraCustomization';
 import {ExtraCustomizationMenu} from './ExtraCustomizationMenu';
 import {RestModeSettings} from './RestModeSettings';
@@ -92,7 +91,6 @@ function ModMenu({onClose}: {onClose: () => void}) {
         <SearchSection keywords="rest mode sleep break snooze reminders notifications"><RestModeSettings disabled={busy || saving || pkBusy} /></SearchSection>
         <SearchSection keywords="PluralKit front sync token account"><PluralKitSettings disabled={busy || saving} onBusy={setPkBusy} /></SearchSection>
         {enabled.syncPreferences && <SearchSection keywords="cloud sync preferences Discord presence desktop companion"><CloudModSettings disabled={busy || saving || pkBusy} /><DesktopCompanionSettings disabled={busy || saving || pkBusy} /></SearchSection>}
-        <SearchSection keywords="SparkleScript scripts custom mods css editor"><CustomMods disabled={busy || saving || pkBusy} /></SearchSection>
         <SearchSection keywords="support diagnostics updates version changelog discord"><ModSupport disabled={busy || saving || pkBusy} /></SearchSection>
         <Text style={{color: T.muted, fontSize: fs(12)}}>Your choices are saved automatically. Turning a feature off keeps its saved data.</Text>
       </ScrollView>

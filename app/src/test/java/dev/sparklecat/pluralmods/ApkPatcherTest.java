@@ -91,6 +91,33 @@ public class ApkPatcherTest {
         }
     }
 
+    @Test public void addsExtraDexOnlyToSupportedLayout() throws Exception {
+        for (int layout = 0; layout < 3; layout++) {
+            File input = new File(temp, "input" + layout + ".zip"), output = new File(temp, "output" + layout + ".zip");
+            try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(input))) {
+                List<String> names = new ArrayList<>(List.of(ApkPatcher.BUNDLE, "classes.dex", "classes2.dex"));
+                if (layout != 1) names.add("classes3.dex");
+                if (layout == 2) names.add("classes4.dex");
+                for (String name : names) {
+                    zip.putNextEntry(new ZipEntry(name)); zip.write(name.getBytes(StandardCharsets.UTF_8)); zip.closeEntry();
+                }
+            }
+            try {
+                ApkPatcher.rewrite(input, output, () -> new ByteArrayInputStream(new byte[]{1}),
+                    () -> new ByteArrayInputStream(new byte[]{2}), () -> new ByteArrayInputStream(new byte[]{3}),
+                    () -> new ByteArrayInputStream(new byte[]{4}), Map.of(), false);
+                if (layout != 0) fail("must reject unsupported DEX layout");
+                try (ZipFile zip = new ZipFile(output)) {
+                    assertArrayEquals(new byte[]{4}, zip.getInputStream(zip.getEntry("classes4.dex")).readAllBytes());
+                    assertEquals("classes3.dex", new String(zip.getInputStream(zip.getEntry("classes3.dex")).readAllBytes(), StandardCharsets.UTF_8));
+                }
+            } catch (IOException expected) {
+                if (layout == 0) throw expected;
+                assertTrue(expected.getMessage().contains("DEX layout"));
+            }
+        }
+    }
+
     @Test public void signsAndVerifiesAllThreeModsAgainstOfficialRelease() throws Exception {
         String apkPath = System.getenv("PLURAL_STAR_APK");
         Assume.assumeTrue("Set PLURAL_STAR_APK to run real-release integration", apkPath != null);
@@ -112,27 +139,35 @@ public class ApkPatcherTest {
         KeyStore keys = KeyStore.getInstance("PKCS12");
         try (InputStream in = new FileInputStream(store)) { keys.load(in, "test-password".toCharArray()); }
         var signer = new ApkSigner.SignerConfig.Builder("test", (PrivateKey) keys.getKey("test", "test-password".toCharArray()), List.of((X509Certificate) keys.getCertificate("test"))).build();
-        for (String variant : List.of("wallpaper", "storage", "wallpaper-storage")) {
+        for (String variant : matching == null ? List.of("wallpaper", "storage", "wallpaper-storage") : List.of("wallpaper-storage")) {
             File bundle = new File(assets, variant + ".bundle"), output = new File(temp, variant + ".apk");
             assertTrue(bundle.isFile());
             File nativeCode = new File(assets, variant + ".dex");
             boolean fromPack = matching != null && variant.equals("wallpaper-storage");
             ApkPatcher.patch(source, output, expectedHash,
                 () -> fromPack ? matching.open("wallpaper-storage.bundle") : new FileInputStream(bundle),
-                () -> fromPack ? matching.open("wallpaper-storage.dex") : new FileInputStream(nativeCode), signer, note -> {});
+                () -> fromPack ? matching.open("wallpaper-storage.dex") : new FileInputStream(nativeCode),
+                fromPack ? () -> matching.open("primary.dex") : null,
+                fromPack && matching.info.getJSONObject("files").has("extra.dex") ? () -> matching.open("extra.dex") : null,
+                Map.of(), true, signer, note -> {});
             ApkVerifier.Result verification = new ApkVerifier.Builder(output).setMinCheckedPlatformVersion(24).build().verify();
             assertTrue(verification.getErrors().toString(), verification.isVerified());
             try (ZipFile before = new ZipFile(source); ZipFile after = new ZipFile(output)) {
                 Enumeration<? extends ZipEntry> entries = before.entries();
                 while (entries.hasMoreElements()) {
                     ZipEntry e = entries.nextElement();
-                    if (e.getName().equals(ApkPatcher.BUNDLE) || e.getName().equals("classes2.dex") || ApkPatcher.signatureEntry(e.getName())) continue;
+                    if (e.getName().equals(ApkPatcher.BUNDLE) || e.getName().equals("classes2.dex") || fromPack && e.getName().equals("classes.dex") || ApkPatcher.signatureEntry(e.getName())) continue;
                     assertNotNull(e.getName(), after.getEntry(e.getName()));
                     byte[] original = before.getInputStream(e).readAllBytes();
                     assertArrayEquals(e.getName(), e.getName().equals("AndroidManifest.xml") ? MusicManifest.addService(original) : original, after.getInputStream(after.getEntry(e.getName())).readAllBytes());
                 }
                 assertArrayEquals(Files.readAllBytes(bundle.toPath()), after.getInputStream(after.getEntry(ApkPatcher.BUNDLE)).readAllBytes());
                 assertArrayEquals(Files.readAllBytes(nativeCode.toPath()), after.getInputStream(after.getEntry("classes2.dex")).readAllBytes());
+                if (fromPack) {
+                    assertArrayEquals(matching.open("primary.dex").readAllBytes(), after.getInputStream(after.getEntry("classes.dex")).readAllBytes());
+                    if (matching.info.getJSONObject("files").has("extra.dex"))
+                        assertArrayEquals(matching.open("extra.dex").readAllBytes(), after.getInputStream(after.getEntry("classes4.dex")).readAllBytes());
+                }
                 assertArrayEquals(new byte[]{1}, after.getInputStream(after.getEntry(ApkPatcher.PATCHER_MANAGED)).readAllBytes());
             }
         }

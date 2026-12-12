@@ -41,6 +41,9 @@ public final class ApkPatcher {
         patch(source, output, expectedSha256, payload, nativeCode, primaryNativeCode, iconFiles, true, signer, progress);
     }
     public static void patch(File source, File output, String expectedSha256, Payload payload, Payload nativeCode, Payload primaryNativeCode, Map<String, byte[]> iconFiles, boolean musicService, ApkSigner.SignerConfig signer, Progress progress) throws Exception {
+        patch(source, output, expectedSha256, payload, nativeCode, primaryNativeCode, null, iconFiles, musicService, signer, progress);
+    }
+    public static void patch(File source, File output, String expectedSha256, Payload payload, Payload nativeCode, Payload primaryNativeCode, Payload extraNativeCode, Map<String, byte[]> iconFiles, boolean musicService, ApkSigner.SignerConfig signer, Progress progress) throws Exception {
         progress.update("Verifying the original APK…");
         if (expectedSha256 == null || !expectedSha256.matches("[0-9a-f]{64}") || source.length() > MAX_APK || !expectedSha256.equals(sha256(source)))
             throw new IOException("This APK does not match the supported release. Use Download Plural Star to get a compatible official copy.");
@@ -49,7 +52,7 @@ public final class ApkPatcher {
         try {
             progress.update("Applying mods…");
             if (nativeCode == null) throw new IOException("The patch update loader is missing.");
-            rewrite(source, unsigned, payload, nativeCode, primaryNativeCode, iconFiles, musicService);
+            rewrite(source, unsigned, payload, nativeCode, primaryNativeCode, extraNativeCode, iconFiles, musicService);
             progress.update("Preparing the app for installation…");
             new ApkSigner.Builder(Collections.singletonList(signer)).setInputApk(unsigned).setOutputApk(signed)
                 .setMinSdkVersion(24).setV1SigningEnabled(false).setV2SigningEnabled(true).setV3SigningEnabled(false)
@@ -82,6 +85,9 @@ public final class ApkPatcher {
         rewrite(source, output, payload, nativeCode, primaryNativeCode, iconFiles, true);
     }
     static void rewrite(File source, File output, Payload payload, Payload nativeCode, Payload primaryNativeCode, Map<String, byte[]> iconFiles, boolean musicService) throws IOException {
+        rewrite(source, output, payload, nativeCode, primaryNativeCode, null, iconFiles, musicService);
+    }
+    static void rewrite(File source, File output, Payload payload, Payload nativeCode, Payload primaryNativeCode, Payload extraNativeCode, Map<String, byte[]> iconFiles, boolean musicService) throws IOException {
         try (ZipFile input = new ZipFile(source); CountingStream count = new CountingStream(new BufferedOutputStream(new FileOutputStream(output))); ZipOutputStream zip = new ZipOutputStream(count)) {
             Set<String> seen = new HashSet<>();
             boolean found = false, foundNative = false, foundPrimary = false;
@@ -126,6 +132,12 @@ public final class ApkPatcher {
                     zip.putNextEntry(next);
                     try (InputStream in = input.getInputStream(entry)) { copy(in, zip, MAX_APK); }
                 }
+                zip.closeEntry();
+            }
+            if (extraNativeCode != null) {
+                if (!seen.contains("classes3.dex") || seen.contains("classes4.dex")) throw new IOException("Unsupported native DEX layout.");
+                zip.putNextEntry(new ZipEntry("classes4.dex"));
+                try (InputStream in = extraNativeCode.open()) { copy(in, zip, 32L * 1024 * 1024); }
                 zip.closeEntry();
             }
             if (nativeCode != null) {

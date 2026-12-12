@@ -310,6 +310,7 @@ test('saving the main settings form preserves changes made in the mod menu', asy
     './system/BackgroundSection': {BackgroundSection: host('BackgroundSection')},
     '../components/DevSettings': {DevSettings: host('DevSettings')},
     '../utils/saveError': {reportSaveError: error => assert.fail(String(error))},
+    '../utils/secrets': {nextSecretHash: async () => undefined}, '../utils/locks': {secretSet: () => false},
     '../mods/ModMenu': {ModSettingsButton: host('ModSettingsButton')},
     '../store/appStore': {useAppStore: {getState: () => ({appSettings: current})}},
   }, true);
@@ -335,6 +336,7 @@ if (fs.existsSync(path.join(upstream, 'src/app/AppBackground.tsx'))) test('disab
     '../themeContext': {useTheme: () => theme, ThemeProvider: host('ThemeProvider')},
     '../utils/backgroundImage': {backgroundImageUri: name => name && 'file:///media/' + name},
     '../mods/modPreferences': {useModPreferences: () => ({wallpaper: enabled})},
+    '../mods/modOptions': {options: {wallpaper: true}},
     '../mods/extraCustomization': {useExtraCustomization: () => ({enabled: true, fullScreenWallpaper: fullScreen})},
   }, true);
   let renderer;
@@ -515,28 +517,6 @@ test('mod support previews before sharing and opens the patches community', asyn
   assert.equal(calls[1], 'https://discord.gg/Pf2F2BawKV');
   await act(async () => renderer.update(React.createElement(ModSupport, {disabled: true})));
   assert.ok(renderer.root.findAllByType('Button').filter(n => n.props.children !== 'Close diagnostics').every(n => n.props.disabled));
-  await act(async () => renderer.unmount());
-});
-
-test('custom mods import disabled and can be enabled after appearance permission', async () => {
-  const {parseSparkle} = load('sparkleScriptCore.ts'); const rows = []; const dialogs = [];
-  const source = 'mod "Lilac" version "1.0.0" { allow appearance when tap { accent "#abcdef" } }';
-  const {CustomMods} = load('CustomMods.tsx', {
-    'react-native': {View: 'View', Linking: {}, Share: {}, Alert: {alert: (title, message, buttons) => { dialogs.push(title); if (title === 'Enable SparkleScript?') buttons[1].onPress(); }}},
-    '@react-native-documents/picker': {pick: async () => [{uri: 'file://script', size: source.length}], keepLocalCopy: async () => [{status: 'success', localUri: 'file://script'}], isErrorWithCode: () => false, errorCodes: {}},
-    'react-native-blob-util': {fs: {stat: async () => ({size: source.length}), readFile: async () => source, exists: async () => false}}, '../components/AppText': {Text: 'Text'},
-    '../components/controls': {Btn: host('Button'), ToggleRow: host('Toggle')},
-    '../themeContext': {useTheme: () => theme}, '../theme': {fontScale: () => n => n},
-    './sparkleScriptCore': {parseSparkle},
-    './sparkleScripts': {listScripts: () => rows.slice(), loadScripts: async () => {}, runScripts: () => {}, useScriptState: () => ({enabled: true}), setScriptingEnabled: async () => {},
-      saveScripts: async update => { const next = update(rows.slice()); rows.splice(0, rows.length, ...next); }},
-  });
-  let renderer;
-  await act(async () => { renderer = create(React.createElement(CustomMods, {disabled: false})); });
-  await act(async () => renderer.root.findAllByType('Button').find(n => n.props.children === 'Import .sparkle').props.onPress());
-  assert.equal(rows.length, 1); assert.equal(rows[0].enabled, false);
-  await act(async () => renderer.root.findAllByType('Toggle').find(n => n.props.label === 'Lilac').props.onToggle());
-  assert.equal(rows[0].enabled, true); assert.deepEqual(dialogs, ['Mod imported']);
   await act(async () => renderer.unmount());
 });
 

@@ -1,7 +1,7 @@
 export const FRONT_TIERS = ['primary', 'coFront', 'coConscious'] as const;
 export type FrontTierOption = typeof FRONT_TIERS[number];
 export const TAB_OPTIONS = ['front', 'members', 'hub', 'journal', 'history'] as const;
-export const TILE_OPTIONS = ['planner', 'retroHistory', 'statistics', 'chat', 'mailbox', 'whiteboard', 'colors', 'network', 'polls', 'systemMap', 'customFields', 'systemManager', 'archive', 'share', 'credits', 'discord', 'supportPS'] as const;
+export const TILE_OPTIONS = ['planner', 'retroHistory', 'statistics', 'chat', 'mailbox', 'whiteboard', 'colors', 'network', 'polls', 'systemMap', 'customFields', 'systemManager', 'archive', 'share', 'credits', 'discord', 'supportPS', 'modManager'] as const;
 export const NAV_OPTIONS = [...TAB_OPTIONS, ...TILE_OPTIONS] as const;
 export type NavigationOption = typeof NAV_OPTIONS[number];
 export const COLOR_OPTIONS = ['canvas', 'surface', 'card', 'border', 'borderLt', 'accentBg', 'dim', 'muted', 'toggleOff', 'danger', 'dangerBg', 'success', 'successBg', 'info', 'infoBg'] as const;

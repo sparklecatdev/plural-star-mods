@@ -37,7 +37,7 @@ def main():
     if not SOURCE.exists():
         run('git', 'clone', 'https://github.com/ByHanyou/Plural-Star.git', str(SOURCE), cwd=ROOT)
     run('git', 'fetch', 'origin', commit)
-    run('git', 'checkout', '--detach', commit)
+    run('git', 'checkout', '--force', '--detach', commit)
     # .work/upstream is disposable generated build state, never a user's checkout.
     run('git', 'reset', '--hard', commit)
     # Reinstall when the upstream lockfile changes, including in reused local builds.
@@ -56,17 +56,22 @@ def main():
         run('git', 'clean', '-fd', '--', 'src', 'scripts')
         wallpaper = 'wallpaper' in variant
         storage = 'storage' in variant
-        if wallpaper:
-            run('git', 'apply', str(ROOT / 'payload/wallpaper-pr-24.patch'))
-        run('git', 'apply', '--unidiff-zero', str(ROOT / 'payload/profile-palettes-pr-23.patch'))
-        run('git', 'apply', str(ROOT / 'payload/pluralkit-pr-11.patch'))
-        run('git', 'apply', str(ROOT / 'payload/no-speaker.patch'))
-        run('git', 'apply', str(ROOT / 'payload/archive-polls.patch'))
-        run('git', 'apply', str(ROOT / 'payload/confirm-once.patch'))
-        run('git', 'apply', str(ROOT / 'payload/device-unlock.patch'))
-        run('git', 'apply', str(ROOT / 'payload/extra-customization.patch'))
-        run('git', 'apply', str(ROOT / 'payload/lock-icon.patch'))
-        run('git', 'apply', str(ROOT / 'payload/rest-mode-pr-25.patch'))
+        port_124 = commit == '394ea143c02d2757c891dda61b812c107da6267a'
+        wallpaper_patch = wallpaper or port_124
+        if port_124:
+            run('git', 'apply', str(ROOT / 'payload/plural-star-1.24.0.patch'))
+        else:
+            if wallpaper_patch:
+                run('git', 'apply', str(ROOT / 'payload/wallpaper-pr-24.patch'))
+            run('git', 'apply', '--unidiff-zero', str(ROOT / 'payload/profile-palettes-pr-23.patch'))
+            run('git', 'apply', str(ROOT / 'payload/pluralkit-pr-11.patch'))
+            run('git', 'apply', str(ROOT / 'payload/no-speaker.patch'))
+            run('git', 'apply', str(ROOT / 'payload/archive-polls.patch'))
+            run('git', 'apply', str(ROOT / 'payload/confirm-once.patch'))
+            run('git', 'apply', str(ROOT / 'payload/device-unlock.patch'))
+            run('git', 'apply', str(ROOT / 'payload/extra-customization.patch'))
+            run('git', 'apply', str(ROOT / 'payload/lock-icon.patch'))
+            run('git', 'apply', str(ROOT / 'payload/rest-mode-pr-25.patch'))
         # Opt-in rich-field table rendering preserves the original renderer otherwise.
         fields = SOURCE / 'src/modals/member/MemberFieldsPanel.tsx'
         text = fields.read_text()
@@ -83,7 +88,7 @@ def main():
         # Allow an optional sheet background opacity without fading its contents.
         sheet = SOURCE / 'src/components/Sheet.tsx'
         text = "import {useExtraCustomization} from '../mods/extraCustomization';\n" + sheet.read_text()
-        assert text.count('  const T = useTheme();') == 1 and text.count('backgroundColor: T.card') == 1
+        assert text.count('  const T = useTheme();') == 1 and text.count('backgroundColor: T.card') == (2 if port_124 else 1)
         assert text.count('backgroundColor={T.card}') == 1 and text.count('style={s.body}') == 1
         text = text.replace('  const T = useTheme();', "  const T = useTheme();\n  const extra = useExtraCustomization();\n  const sheetOpacity = extra.enabled ? extra.sheetOpacity : null;\n  const sheetBackground = sheetOpacity === null ? T.card : T.bg + Math.round(sheetOpacity * 255 / 100).toString(16).padStart(2, '0');\n  const sheetContentBackground = sheetOpacity === null ? T.card : 'transparent';")
         text = text.replace('backgroundColor={T.card}', 'backgroundColor={sheetBackground}')
@@ -101,7 +106,7 @@ def main():
         assert text.count(marker) == 1
         text = text.replace(marker, marker + "\nimport {validRestMode} from '../model/restMode';\nimport {syncNotificationSettings} from '../services/restMode';")
         marker = ('  await commitAppSettings(current => ({...d, backgroundImage: current.backgroundImage}));'
-                  if wallpaper else '  setAppSettings(d);\n  await store.set(KEYS.settings, d);')
+                  if wallpaper_patch else '  setAppSettings(d);\n  await store.set(KEYS.settings, d);')
         assert text.count(marker) == 1
         replacement = """  if (!validRestMode(d.restMode)) throw new Error(i18n.t('notification.restInvalid'));
   await syncNotificationSettings(d);
@@ -115,15 +120,27 @@ def main():
     await reschedulePlannerNotifications(useAppStore.getState().planner);
   }"""
         persist = ('await commitAppSettings(current => ({...d, backgroundImage: current.backgroundImage}));'
-                   if wallpaper else 'await store.set(KEYS.settings, d);\n    setAppSettings(d);')
+                   if wallpaper_patch else 'await store.set(KEYS.settings, d);\n    setAppSettings(d);')
         text = text.replace(marker, replacement.replace('PERSIST_SETTINGS', persist))
         actions.write_text(text)
-        if wallpaper:
+        if wallpaper_patch:
             test = SOURCE / 'scripts/background-settings.test.js'
             text = test.read_text()
             marker = "    '../utils/mediaMigrations': {}, '../services/reminders': {}, '../mailbox/mailbox': {},"
             assert text.count(marker) == 1
-            test.write_text(text.replace(marker, marker + "\n    '../model/restMode': {validRestMode: () => true}, '../services/restMode': {syncNotificationSettings: async () => {}},"))
+            text = text.replace(marker, marker + "\n    '../model/restMode': {validRestMode: () => true}, '../services/restMode': {syncNotificationSettings: async () => {}},")
+            if port_124:
+                text = text.replace("  imports['./settings'] = load(", "  imports['../sync/settingsMerge'] = {stampSettings: (_old, value) => value};\n  imports['./settings'] = load(")
+                text = text.replace("'../utils': {},", "'../utils': {setDateOrder: () => {}},")
+            test.write_text(text)
+            if port_124:
+                test = SOURCE / 'scripts/restore-settings.test.js'
+                text = test.read_text()
+                marker = "    './convert': {}, './spApi': {},"
+                assert text.count(marker) == 1
+                text = text.replace(marker, marker + "\n    '../sync/settingsMerge': {stampSettings: (_old, value) => value}, './zipReader': {openZipFile: async () => null},")
+                text = text.replace("'../utils/log': {},", "'../utils/log': {log: {debug: () => {}}},")
+                test.write_text(text)
         # Keep tier customization opt-in and leave hidden tier data untouched.
         theme = SOURCE / 'src/theme.ts'
         text = theme.read_text()
@@ -291,7 +308,7 @@ export const GroupBrowsePane = (props: React.ComponentProps<typeof Classic>) =>
         assert text.count(target) == 1
         text = text.replace(target, "  useEffect(() => { if (!archiveOnly) setListFields({groups: true, descriptions: true, pronouns: true, roles: true, count: true, ...savedListFields}); }, [archiveOnly, savedListFields]);\n" + target)
         members_screen.write_text(text)
-        if wallpaper:
+        if wallpaper_patch:
             history_screen = SOURCE / 'src/screens/HistoryScreen.tsx'
             history_text = history_screen.read_text()
             target = 'backgroundColor: T.bg, paddingHorizontal: 16, paddingTop: landscape'
@@ -364,7 +381,7 @@ export const GroupBrowsePane = (props: React.ComponentProps<typeof Classic>) =>
         sheet = 'footer={<Btn instant onPress={save}>{t(\'common.save\')}</Btn>}>'
         assert settings_text.count(sheet) == 1
         settings_text = settings_text.replace(sheet, sheet + '\n      <ModSettingsButton />')
-        if wallpaper:
+        if wallpaper_patch:
             image = SOURCE / 'src/components/BackgroundImage.tsx'
             image_text = "import {useExtraCustomization} from '../mods/extraCustomization';\n" + image.read_text()
             target = '  const uri = backgroundImageUri(filename);'
@@ -378,10 +395,10 @@ export const GroupBrowsePane = (props: React.ComponentProps<typeof Classic>) =>
             settings_text = settings_text.replace('onSelectPalette, onChangeBackground, onOpenProfile', 'onSelectPalette, onOpenProfile')
             background = SOURCE / 'src/app/AppBackground.tsx'
             background_text = background.read_text()
-            background_text = "import {useExtraCustomization} from '../mods/extraCustomization';\nimport {useModPreferences} from '../mods/modPreferences';\n" + background_text
+            background_text = "import {options} from '../mods/modOptions';\nimport {useExtraCustomization} from '../mods/extraCustomization';\nimport {useModPreferences} from '../mods/modPreferences';\n" + background_text
             target = '  const filename = useAppStore(s => s.appSettings.backgroundImage);'
             assert target in background_text
-            background_text = background_text.replace(target, '  const enabled = useModPreferences();\n  const selected = useAppStore(s => s.appSettings.backgroundImage);\n  const filename = enabled.wallpaper ? selected : undefined;')
+            background_text = background_text.replace(target, '  const enabled = useModPreferences();\n  const selected = useAppStore(s => s.appSettings.backgroundImage);\n  const filename = enabled.wallpaper && options.wallpaper ? selected : undefined;')
             target = '  const hasImage = !!backgroundImageUri(filename);'
             assert background_text.count(target) == 1
             background_text = background_text.replace(target, target + "\n  const extra = useExtraCustomization();\n  const fullScreen = hasImage && extra.enabled && extra.fullScreenWallpaper;")
@@ -403,19 +420,19 @@ export const GroupBrowsePane = (props: React.ComponentProps<typeof Classic>) =>
         app = SOURCE / 'App.tsx'
         app_text = app.read_text()
         app_text = "import {MusicRoot} from './src/mods/MusicPlayer';\nimport {PatchUpdatePrompt} from './src/mods/PatchUpdatePrompt';\nimport {useModCloudSync} from './src/mods/cloudMods';\n" + app_text
-        if wallpaper:
-            app_text = "import {BackgroundImage} from './src/components/BackgroundImage';\nimport {useModPreferences} from './src/mods/modPreferences';\nimport {useExtraCustomization} from './src/mods/extraCustomization';\n" + app_text
+        if wallpaper_patch:
+            app_text = "import {options} from './src/mods/modOptions';\nimport {BackgroundImage} from './src/components/BackgroundImage';\nimport {useModPreferences} from './src/mods/modPreferences';\nimport {useExtraCustomization} from './src/mods/extraCustomization';\n" + app_text
             target = '  const appSettings = useAppStore(s => s.appSettings);'
             assert app_text.count(target) == 1
-            app_text = app_text.replace(target, target + "\n  const wallpaperEnabled = useModPreferences().wallpaper;\n  const extra = useExtraCustomization();")
-            target = '        <AppHeader systemName='
+            app_text = app_text.replace(target, target + "\n  const wallpaperEnabled = useModPreferences().wallpaper && options.wallpaper;\n  const extra = useExtraCustomization();")
+            target = ('      ' if port_124 else '        ') + '<AppHeader systemName='
             assert app_text.count(target) == 1
             app_text = app_text.replace(target, "        {wallpaperEnabled && extra.enabled && extra.fullScreenWallpaper && !!appSettings.backgroundImage && <BackgroundImage filename={appSettings.backgroundImage} theme={C} />}\n" + target)
 
         target = '  useBackToFront(locked, loaded);'
         assert app_text.count(target) == 1
         app_text = app_text.replace(target, target + '\n  useModCloudSync(loaded && !firstRun && !locked);')
-        target = '        <AppModals isSinglet={isSinglet} selfMember={selfMember} />'
+        target = ('      ' if port_124 else '        ') + '<AppModals isSinglet={isSinglet} selfMember={selfMember} />'
         assert app_text.count(target) == 1
         app_text = app_text.replace(target, target + '\n        <MusicRoot />\n        <PatchUpdatePrompt enabled={loaded && !firstRun && !locked} />')
         app.write_text(app_text)
@@ -431,12 +448,11 @@ export const GroupBrowsePane = (props: React.ComponentProps<typeof Classic>) =>
         text = text.replace(ending, '\n});\n\nnotifee.onBackgroundEvent')
         entry.write_text(text)
         run('npm', 'run', 'typecheck')
-        if wallpaper:
+        if wallpaper_patch:
             run('node', '--test', 'scripts/background-settings.test.js', 'scripts/restore-settings.test.js')
         run('node', str(ROOT / 'tests/storage.test.cjs'), str(SOURCE))
         run('node', str(ROOT / 'tests/mods.test.cjs'), str(SOURCE))
         run('node', str(ROOT / 'tests/music.test.cjs'), str(SOURCE))
-        run('node', str(ROOT / 'tests/sparklescript.test.cjs'), str(SOURCE))
         run('node', str(ROOT / 'tests/field-tables.test.cjs'), str(SOURCE))
         run('node', str(ROOT / 'tests/cloud-mods.test.cjs'), str(SOURCE))
         run('node', str(ROOT / 'tests/ui.test.cjs'), str(SOURCE))

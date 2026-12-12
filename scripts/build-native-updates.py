@@ -3,6 +3,7 @@
 import hashlib
 import os
 import pathlib
+import shutil
 import subprocess
 import urllib.request
 import zipfile
@@ -51,8 +52,11 @@ def main():
     run(str(java / 'jar'), '--create', '--file', str(hook / 'hook.jar'), '-C', str(hook), 'app/notifee/core/RestMode.class', '-C', str(hook), 'app/notifee/core/RestModeHook.class')
     run(str(sdk / 'build-tools/36.0.0/d8'), '--min-api', '26', '--lib', str(sdk / 'platforms/android-36/android.jar'),
         '--classpath', str(guava), '--output', str(hook), str(hook / 'hook.jar'))
+    host_in_primary = base['commit'] == '394ea143c02d2757c891dda61b812c107da6267a'
+    primary = ROOT / 'app/src/main/assets/payloads/primary.dex'
+    notification_output = work / 'notification-primary.dex' if host_in_primary else primary
     run(str(java / 'java'), '-cp', str(ROOT / 'native-tools/build/install/native-tools/lib/*'), 'dev.sparklecat.tools.PatchNotifications',
-        str(work / 'original-primary.dex'), str(hook / 'classes.dex'), str(ROOT / 'app/src/main/assets/payloads/primary.dex'))
+        str(work / 'original-primary.dex'), str(hook / 'classes.dex'), str(notification_output))
     for variant in ('wallpaper', 'storage', 'wallpaper-storage'):
         target = work / variant
         target.mkdir(exist_ok=True)
@@ -68,7 +72,23 @@ def main():
         run(str(java / 'jar'), '--create', '--file', str(target / 'loader.jar'), '-C', str(target), 'dev')
         run(str(sdk / 'build-tools/36.0.0/d8'), '--min-api', '26', '--lib', str(sdk / 'platforms/android-36/android.jar'),
             '--classpath', str(react_classes), '--output', str(target), str(target / 'loader.jar'))
-        run(str(ROOT / 'native-tools/build/install/native-tools/bin/native-tools'), str(work / 'original.dex'), str(target / 'classes.dex'), str(ROOT / f'app/src/main/assets/payloads/{variant}.dex'))
+        output = ROOT / f'app/src/main/assets/payloads/{variant}.dex'
+        if host_in_primary:
+            merged = target / 'merged'
+            merged.mkdir(exist_ok=True)
+            for old in merged.glob('classes*.dex'):
+                old.unlink()
+            run(str(sdk / 'build-tools/36.0.0/d8'), '--min-api', '26', '--output', str(merged), str(work / 'original.dex'), str(target / 'classes.dex'))
+            parts = list(merged.glob('classes*.dex'))
+            if len(parts) != 2:
+                raise ValueError('Unexpected number of combined DEX files')
+            shutil.copyfile(merged / 'classes.dex', output)
+            if variant == 'wallpaper-storage':
+                shutil.copyfile(merged / 'classes2.dex', ROOT / 'app/src/main/assets/payloads/extra.dex')
+            if variant == 'wallpaper-storage':
+                run(str(ROOT / 'native-tools/build/install/native-tools/bin/native-tools'), str(notification_output), str(target / 'classes.dex'), str(primary), 'host-only')
+        else:
+            run(str(ROOT / 'native-tools/build/install/native-tools/bin/native-tools'), str(work / 'original.dex'), str(target / 'classes.dex'), str(output))
 
 if __name__ == '__main__':
     main()

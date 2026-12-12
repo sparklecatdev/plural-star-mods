@@ -1,0 +1,3596 @@
+diff --git a/App.tsx b/App.tsx
+index c2b9728..eeabbf7 100644
+--- a/App.tsx
++++ b/App.tsx
+@@ -30,6 +30,7 @@ import {createStartup} from './src/app/startup/loadAll';
+ import type {Startup} from './src/app/startup/loadAll';
+ import {TabHost, initialTabMemory} from './src/app/TabHost';
+ import type {TabMemory} from './src/app/TabHost';
++import {AppBackground} from './src/app/AppBackground';
+ import {AppModals} from './src/app/AppModals';
+ import {FarewellDialog} from './src/app/FarewellDialog';
+ import {useAppTheme} from './src/app/useAppTheme';
+@@ -145,7 +146,7 @@ function MainAppContent() {
+       <StatusBar barStyle={C.isLight ? 'dark-content' : 'light-content'} />
+       <AppHeader systemName={system.name || t('systemProfile.unnamed')} canLock={appLockOn} onLock={() => setLocked(true)} onOpenSettings={openSystem}
+         onOpenProfile={isSinglet ? undefined : openSystemProfile} />
+-      <TabHost isSinglet={isSinglet} screens={screens} memory={tabMemoryRef} />
++      <AppBackground><TabHost isSinglet={isSinglet} screens={screens} memory={tabMemoryRef} /></AppBackground>
+       <AppModals isSinglet={isSinglet} selfMember={selfMember} />
+       <FarewellDialog visible={farewell.visible} onClose={farewell.close} />
+     </View>
+diff --git a/scripts/background-settings.test.js b/scripts/background-settings.test.js
+new file mode 100644
+index 0000000..059ae50
+--- /dev/null
++++ b/scripts/background-settings.test.js
+@@ -0,0 +1,174 @@
++// Run with: node --test scripts/background-settings.test.js
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const {test} = require('node:test');
++const babel = require('@babel/core');
++
++function load(file, imports) {
++  const filename = path.resolve(__dirname, '..', file);
++  const {code} = babel.transformSync(fs.readFileSync(filename, 'utf8'), {
++    filename, presets: ['module:@react-native/babel-preset'], babelrc: false, configFile: false,
++  });
++  const context = {exports: {}, require: name => {
++    if (name.startsWith('@babel/runtime/helpers/')) return require(name);
++    assert.ok(Object.hasOwn(imports, name), `Unexpected import: ${name}`);
++    return imports[name];
++  }};
++  vm.runInNewContext(code, context, {filename});
++  return context.exports;
++}
++const plain = value => JSON.parse(JSON.stringify(value));
++function harness() {
++  let state = {appSettings: {backgroundImage: 'old.png', language: 'en'},
++    setAppSettings: value => { state.appSettings = value; }, setActivePaletteId: () => {}};
++  let stored = plain(state.appSettings);
++  let fail = false;
++  let gate;
++  const removed = [];
++  let n = 0;
++  const store = {set: async (key, value) => {
++    if (gate) await gate;
++    if (fail) throw Error('disk full');
++    if (key === 'settings') stored = plain(value);
++  }};
++  const imports = {
++    '../storage': {KEYS: {settings: 'settings'}, store},
++    './appStore': {useAppStore: {getState: () => state}},
++    '../mods/pluralKitSync': {syncPluralKitFront: () => {}},
++  };
++  imports['./settings'] = load('src/store/settings.ts', imports);
++  Object.assign(imports, {
++    '../utils': {}, '../i18n/i18n': {changeLanguage: async () => {}}, '../utils/gpsLocation': {},
++    '../utils/permissions': {}, '../utils/log': {}, '../utils/emitter': {Emitter: class {}},
++    '../theme': {LIGHT_PALETTE: {id: 'light'}}, '../utils/mediaUtils': {},
++    '../utils/mediaMigrations': {}, '../services/reminders': {}, '../mailbox/mailbox': {},
++    '../utils/backgroundImage': {
++      saveBackgroundImageFromUri: async () => `new-${++n}.png`,
++      removeBackgroundImage: async name => { if (name) removed.push(name); },
++    },
++  });
++  return {actions: load('src/store/actions.ts', imports), state, removed,
++    stored: () => stored, fail: value => { fail = value; }, hold: promise => { gate = promise; }};
++}
++
++test('replacing and removing delete only the formerly committed file', async () => {
++  const h = harness();
++  await h.actions.changeBackgroundImage('content://gallery/photo');
++  assert.equal(h.stored().backgroundImage, 'new-1.png');
++  assert.deepEqual(h.removed, ['old.png']);
++  await h.actions.changeBackgroundImage();
++  assert.equal(h.stored().backgroundImage, undefined);
++  assert.deepEqual(h.removed, ['old.png', 'new-1.png']);
++});
++
++test('failed replacement retains the current file and settings and cleans the new file', async () => {
++  const h = harness();
++  h.fail(true);
++  await assert.rejects(h.actions.changeBackgroundImage('file:///photo'), /disk full/);
++  assert.equal(h.state.appSettings.backgroundImage, 'old.png');
++  assert.equal(h.stored().backgroundImage, 'old.png');
++  assert.deepEqual(h.removed, ['new-1.png']);
++  h.fail(false);
++  await h.actions.changeBackgroundImage('file:///photo');
++  assert.equal(h.stored().backgroundImage, 'new-2.png');
++});
++
++test('failed removal preserves the selected background', async () => {
++  const h = harness();
++  h.fail(true);
++  await assert.rejects(h.actions.changeBackgroundImage(), /disk full/);
++  assert.equal(h.state.appSettings.backgroundImage, 'old.png');
++  assert.deepEqual(h.removed, []);
++});
++
++test('concurrent background, palette and list saves persist all changes', async () => {
++  const h = harness();
++  await Promise.all([
++    h.actions.changeBackgroundImage('file:///photo'),
++    h.actions.selectPalette('light'),
++    h.actions.saveMemberSortMode('name'),
++  ]);
++  assert.deepEqual(h.stored(), {backgroundImage: 'new-1.png', language: 'en',
++    activePaletteId: 'light', lightMode: true, memberSortMode: 'name'});
++  assert.deepEqual(plain(h.state.appSettings), h.stored());
++});
++
++test('saving an older settings draft never restores a replaced or removed image', async () => {
++  const h = harness();
++  const draft = {...h.state.appSettings, language: 'fr'};
++  await h.actions.changeBackgroundImage('file:///photo');
++  await h.actions.saveAppSettings(draft);
++  assert.equal(h.stored().backgroundImage, 'new-1.png');
++  await h.actions.changeBackgroundImage();
++  await h.actions.saveAppSettings(draft);
++  assert.equal(h.stored().backgroundImage, undefined);
++  assert.equal(h.stored().language, 'fr');
++});
++
++test('overlapping replacements leave only the latest image selected', async () => {
++  const h = harness();
++  await Promise.all([h.actions.changeBackgroundImage('file:///a'), h.actions.changeBackgroundImage('file:///b')]);
++  assert.equal(h.stored().backgroundImage, 'new-2.png');
++  assert.deepEqual(h.removed.sort(), ['new-1.png', 'old.png']);
++});
++
++test('an in-flight disk write keeps the current background alive', async () => {
++  const h = harness();
++  let release;
++  h.hold(new Promise(resolve => { release = resolve; }));
++  const saving = h.actions.changeBackgroundImage('file:///photo');
++  await new Promise(resolve => setImmediate(resolve));
++  assert.equal(h.state.appSettings.backgroundImage, 'old.png');
++  assert.deepEqual(h.removed, []);
++  release();
++  await saving;
++  assert.equal(h.state.appSettings.backgroundImage, 'new-1.png');
++});
++
++test('native file utility accepts content/file URIs and confines deletion to background files', async () => {
++  const copies = [], removed = [];
++  let fail = false, animated = false;
++  const moves = [];
++  const media = load('src/utils/backgroundImage.ts', {'./mediaFiles': {
++    BACKGROUND_DIR: '/documents/ps_backgrounds', ensureDir: async () => {},
++    fs: {readFile: async () => animated ? 'gif' : 'png', mv: async (...args) => moves.push(args)},
++    sniffImageExt: value => value,
++    removeIfExists: async name => removed.push(name),
++    downscaleOrCopy: async (...args) => { copies.push(args); if (fail) throw Error('copy failed'); },
++  }});
++  for (const uri of ['content://provider/42', 'file:///camera.jpg']) {
++    const name = await media.saveBackgroundImageFromUri(uri);
++    assert.match(name, /^background-[a-z0-9-]+\.(png|gif)$/);
++    assert.equal(copies.at(-1)[0], uri);
++    assert.equal(copies.at(-1)[2], 1920);
++    assert.equal(media.backgroundImageUri(name), `/documents/ps_backgrounds/${name}`.replace(/^/, 'file://'));
++  }
++  animated = true;
++  const gif = await media.saveBackgroundImageFromUri('content://provider/animated');
++  assert.match(gif, /^background-[a-z0-9-]+\.gif$/);
++  assert.equal(media.backgroundImageUri(gif), `file:///documents/ps_backgrounds/${gif}`);
++  assert.equal(moves[0][1], `/documents/ps_backgrounds/${gif}`);
++  await assert.rejects(media.saveBackgroundImageFromUri('https://example.com/photo'));
++  for (const invalid of ['../avatar.png', 'file:///photo', '', undefined]) {
++    assert.equal(media.backgroundImageUri(invalid), undefined);
++    await media.removeBackgroundImage(invalid);
++  }
++  assert.deepEqual(removed, []);
++  fail = true;
++  await assert.rejects(media.saveBackgroundImageFromUri('content://provider/bad'), /copy failed/);
++  assert.equal(removed[0], copies.at(-1)[1]);
++});
++
++test('export omits the device filename without changing settings or selected moods', async () => {
++  const settings = {backgroundImage: 'local.png', customMoods: ['calm'], language: 'en'};
++  const {buildExportBase} = load('src/export/payload.ts', {
++    '../utils': {}, '../storage': {KEYS: {settings: 'settings'}, store: {get: async key => key === 'settings' ? settings : undefined}},
++    '../utils/concurrency': {},
++  });
++  const data = await buildExportBase({}, [], [], [], {settings: true, moods: true});
++  assert.deepEqual(plain(data.settings), {customMoods: ['calm'], language: 'en'});
++  assert.equal(settings.backgroundImage, 'local.png');
++  assert.deepEqual(plain(data.customMoods), ['calm']);
++});
+diff --git a/scripts/rest-mode.test.cjs b/scripts/rest-mode.test.cjs
+new file mode 100644
+index 0000000..84942a1
+--- /dev/null
++++ b/scripts/rest-mode.test.cjs
+@@ -0,0 +1,470 @@
++const assert = require('node:assert/strict');
++const {test} = require('node:test');
++const {transformFileSync} = require('@babel/core');
++const path = require('node:path');
++
++process.env.TZ = 'America/New_York';
++
++// Use the existing Babel toolchain to exercise the TypeScript without a mobile runtime.
++function load(file, dependencies = {}) {
++  const {code} = transformFileSync(path.join(__dirname, '..', file), {
++    babelrc: false,
++    configFile: false,
++    plugins: ['@babel/plugin-transform-typescript', '@babel/plugin-transform-modules-commonjs'],
++  });
++  const module = {exports: {}};
++  new Function('require', 'module', 'exports', code)(name => {
++    assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
++    return dependencies[name];
++  }, module, module.exports);
++  return module.exports;
++}
++
++const rest = load('src/model/restMode.ts');
++const time = load('src/utils/time.ts');
++const recurrence = load('src/utils/recurrence.ts', {'./time': time});
++const night = {enabled: true, start: '22:00', end: '08:00'};
++const at = value => new Date(value).getTime();
++
++test('validates times and treats invalid enabled schedules as quiet', () => {
++  for (const clock of ['24:00', '12:60', '9:00', '', null]) assert.equal(rest.clockMinutes(clock), null);
++  assert.equal(rest.clockMinutes('23:59'), 1439);
++  assert.equal(rest.validRestMode({...night, end: '22:00'}), false);
++  assert.equal(rest.isResting({...night, start: 'invalid'}), true);
++  assert.equal(rest.nextAllowedNotification({...night, start: 'invalid'}, Date.now()), null);
++  assert.equal(rest.isResting({...night, enabled: false}), false);
++  assert.equal(rest.isResting(undefined), false);
++  for (const invalid of [NaN, Infinity, -Infinity, 1e20]) {
++    assert.equal(rest.isResting(night, invalid), true);
++    assert.equal(rest.nextAllowedNotification(night, invalid), null);
++    assert.equal(rest.nextRestBoundary(night, invalid), null);
++  }
++});
++
++test('overnight and daytime windows include the start and exclude the end', () => {
++  for (const [clock, quiet] of [['21:59', false], ['22:00', true], ['00:00', true], ['07:59', true], ['08:00', false]]) {
++    assert.equal(rest.isResting(night, at(`2026-10-25T${clock}:00`)), quiet, clock);
++  }
++  const daytime = {...night, start: '09:00', end: '17:00'};
++  assert.equal(rest.isResting(daytime, at('2026-10-25T09:00:00')), true);
++  assert.equal(rest.isResting(daytime, at('2026-10-25T17:00:00')), false);
++  assert.equal(rest.isResting(daytime, at('2026-10-25T23:00:00')), false);
++});
++
++test('resumes the next morning across daylight saving changes', () => {
++  for (const [evening, morning, hours] of [
++    ['2026-03-07T22:00:00', '2026-03-08T08:00:00', 9],
++    ['2026-10-31T22:00:00', '2026-11-01T08:00:00', 11],
++  ]) {
++    const resume = rest.nextAllowedNotification(night, at(evening));
++    assert.equal(resume, at(morning));
++    assert.equal(resume - at(evening), hours * 3600000);
++    assert.equal(rest.nextRestBoundary(night, at(evening)), resume);
++    assert.equal(rest.nextRestBoundary(night, resume), at(`${morning.slice(0, 10)}T22:00:00`));
++  }
++  const noon = at('2026-10-25T12:00:00');
++  assert.equal(rest.nextAllowedNotification(night, noon), noon);
++  assert.equal(rest.nextRestBoundary({...night, enabled: false}, noon), null);
++});
++
++test('resumes at the remaining occurrence of a repeated rest end', () => {
++  const mode = {...night, end: '01:45'};
++  for (const offset of ['-04:00', '-05:00']) {
++    const now = at(`2026-11-01T01:35:00${offset}`);
++    const end = at(`2026-11-01T01:45:00${offset}`);
++    assert.equal(rest.nextAllowedNotification(mode, now), end);
++    assert.equal(rest.nextRestBoundary(mode, now), end);
++    assert.equal(rest.nextAllowedNotification(mode, end), end);
++  }
++  const now = at('2026-11-01T01:35:20.500-05:00');
++  assert.equal(rest.nextAllowedNotification(mode, now) - now, 579500);
++});
++
++test('selects the next repeated rest start before advancing to tomorrow', () => {
++  const mode = {...night, start: '01:30', end: '01:45'};
++  for (const offset of ['-04:00', '-05:00']) {
++    assert.equal(rest.nextRestBoundary(mode, at(`2026-11-01T01:15:00${offset}`)),
++      at(`2026-11-01T01:30:00${offset}`));
++    const start = at(`2026-11-01T01:30:00${offset}`);
++    assert.equal(rest.isResting(mode, start), true);
++    assert.equal(rest.nextRestBoundary(mode, start), at(`2026-11-01T01:45:00${offset}`));
++  }
++  for (const clock of ['01:45:00', '01:50:00']) {
++    assert.equal(rest.nextRestBoundary(mode, at(`2026-11-01T${clock}-04:00`)),
++      at('2026-11-01T01:30:00-05:00'));
++  }
++  assert.equal(rest.nextRestBoundary(mode, at('2026-11-01T01:45:00-05:00')),
++    at('2026-11-02T01:30:00-05:00'));
++});
++
++test('skipped rest ends resume at the clock jump', () => {
++  const mode = {...night, end: '02:30'};
++  const end = at('2026-03-08T03:00:00-04:00');
++  for (const value of ['2026-03-07T22:00:00-05:00', '2026-03-08T01:30:00-05:00', '2026-03-08T01:59:59.999-05:00']) {
++    assert.equal(rest.nextAllowedNotification(mode, at(value)), end);
++    assert.equal(rest.nextRestBoundary(mode, at(value)), end);
++  }
++  assert.equal(rest.nextAllowedNotification(mode, end), end);
++});
++
++test('boundaries follow actual rest state through skipped windows and rollback re-entry', () => {
++  for (const [start, end, now, boundary] of [
++    ['02:30', '04:00', '2026-03-08T01:30:00-05:00', '2026-03-08T03:00:00-04:00'],
++    ['02:30', '03:15', '2026-03-08T01:30:00-05:00', '2026-03-08T03:00:00-04:00'],
++    ['02:30', '02:45', '2026-03-08T01:30:00-05:00', '2026-03-09T02:30:00-04:00'],
++    ['03:30', '04:00', '2026-03-08T01:30:00-05:00', '2026-03-08T03:30:00-04:00'],
++    ['22:00', '01:45', '2026-11-01T01:50:00-04:00', '2026-11-01T01:00:00-05:00'],
++    ['01:15', '02:30', '2026-11-01T01:50:00-04:00', '2026-11-01T01:00:00-05:00'],
++  ]) {
++    const mode = {enabled: true, start, end};
++    assert.equal(rest.nextRestBoundary(mode, at(now)), at(boundary), `${start}–${end} at ${now}`);
++  }
++});
++
++test('boundary calculations match a timeline scan in multiple time zones', () => {
++  const fixtures = [
++    ['America/New_York', '2026-03-08T05:00:00Z'],
++    ['America/New_York', '2026-11-01T04:00:00Z'],
++    ['Europe/Berlin', '2026-03-28T23:00:00Z'],
++    ['Europe/Berlin', '2026-10-24T22:00:00Z'],
++    ['Australia/Lord_Howe', '2026-10-03T13:30:00Z'],
++    ['Australia/Lord_Howe', '2026-04-04T13:00:00Z'],
++    ['Asia/Kathmandu', '2026-03-07T18:15:00Z'],
++    ['UTC', '2026-03-08T00:00:00Z'],
++  ];
++  try {
++    for (const [zone, midnight] of fixtures) {
++      process.env.TZ = zone;
++      for (const [start, end] of [['22:00', '02:30'], ['22:00', '01:45'], ['01:15', '02:30'], ['02:30', '02:45'], ['02:30', '04:00'], ['09:00', '17:00']]) {
++        const mode = {enabled: true, start, end};
++        for (let hour = 0; hour < 6; hour++) {
++          const now = at(midnight) + hour * 3600000 + 12345;
++          const initial = rest.isResting(mode, now);
++          let expected = Math.floor(now / 60000) * 60000 + 60000;
++          const limit = now + 3 * 86400000;
++          while (expected < limit && rest.isResting(mode, expected) === initial) expected += 60000;
++          assert.ok(expected < limit);
++          const label = `${zone} ${start}–${end} ${new Date(now).toISOString()}`;
++          assert.equal(rest.nextRestBoundary(mode, now), expected, label);
++          assert.equal(rest.nextAllowedNotification(mode, now), initial ? expected : now, label);
++        }
++      }
++    }
++  } finally {
++    process.env.TZ = 'America/New_York';
++  }
++});
++
++function scheduler(settings, os = 'ios') {
++  const scheduled = [];
++  const cancelled = [];
++  const occurrenceCalls = [];
++  const reminders = load('src/services/reminders.ts', {
++    'react-native-notify-kit': {
++      createTriggerNotification: async (notification, trigger) => scheduled.push({notification, trigger}),
++      cancelTriggerNotification: async id => cancelled.push(id),
++      RepeatFrequency: {HOURLY: 'hourly', DAILY: 'daily', WEEKLY: 'weekly'},
++    },
++    'react-native': {Platform: {OS: os}},
++    '../model/restMode': rest,
++    './restMode': {notificationSettings: async () => settings},
++    '../utils': {...time, ...recurrence, fmtTime: String, plannerNextOccurrence: (...args) => {
++      occurrenceCalls.push(args);
++      return recurrence.plannerNextOccurrence(...args);
++    }},
++    '../utils/log': {log: {error: (...args) => { throw args.at(-1); }}},
++    '../i18n/i18n': {t: key => key},
++    './notify': {
++      REMINDER_ANDROID: {},
++      setupReminderChannel: async () => {},
++      cancelTriggersWithPrefix: async prefix => cancelled.push(prefix),
++      timestampTrigger: (timestamp, repeatFrequency) => ({timestamp, repeatFrequency}),
++    },
++  });
++  return {...reminders, scheduled, cancelled, occurrenceCalls};
++}
++
++test('iOS front checks repeat only at allowed daily times and restore hourly scheduling', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-10-25T12:00:00');
++  try {
++    const settings = {notificationsEnabled: true, restMode: night};
++    const s = scheduler(settings);
++    await s.scheduleFrontCheckReminder(1);
++    assert.equal(s.scheduled.length, 14);
++    for (const {trigger} of s.scheduled) {
++      assert.equal(trigger.repeatFrequency, 'daily');
++      assert.equal(rest.isResting(night, trigger.timestamp), false);
++    }
++    assert.ok(s.cancelled.includes('ps-front-check'));
++    assert.ok(s.cancelled.includes('ps-front-check-'));
++    settings.restMode = {...night, enabled: false};
++    s.scheduled.length = 0;
++    await s.scheduleFrontCheckReminder(1);
++    assert.equal(s.scheduled.length, 1);
++    assert.equal(s.scheduled[0].trigger.repeatFrequency, 'hourly');
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('iOS front checks keep distinct local slots across clock changes', async () => {
++  const originalNow = Date.now;
++  const originalZone = process.env.TZ;
++  const fixtures = [
++    ['America/New_York', '2026-03-07T12:17:23-05:00'],
++    ['America/New_York', '2026-10-31T12:17:23-04:00'],
++    ['America/New_York', '2026-03-08T01:17:23-05:00'],
++    ['America/New_York', '2026-11-01T01:17:23-04:00'],
++    ['America/New_York', '2026-11-01T01:17:23-05:00'],
++    ['Europe/Berlin', '2026-03-28T12:17:23+01:00'],
++    ['Europe/Berlin', '2026-10-24T12:17:23+02:00'],
++    ['Australia/Lord_Howe', '2026-10-03T12:17:23+10:30'],
++    ['Australia/Lord_Howe', '2026-10-03T02:17:23+10:30'],
++    ['Australia/Lord_Howe', '2026-04-04T12:47:23+11:00'],
++    ['Asia/Kathmandu', '2026-03-07T12:17:23+05:45'],
++    ['UTC', '2026-03-07T12:17:23Z'],
++  ];
++  try {
++    for (const [zone, value] of fixtures) {
++      process.env.TZ = zone;
++      const now = at(value);
++      Date.now = () => now;
++      const local = new Date(now);
++      // Independent timeline oracle: take the first future match for each clock hour.
++      const nextByHour = new Map();
++      for (let probe = now + 60000; probe < now + 3 * 86400000 && nextByHour.size < 24; probe += 60000) {
++        const date = new Date(probe);
++        if (date.getMinutes() === local.getMinutes() && !nextByHour.has(date.getHours())) nextByHour.set(date.getHours(), probe);
++      }
++      for (const interval of [1, 2, 3, 4, 6, 8, 12, 24, 5]) {
++        for (const mode of [night, {...night, enabled: false}, {...night, start: '03:00', end: '04:00'}]) {
++          // The unrestricted hourly case uses one native hourly trigger.
++          if (interval === 1 && !mode.enabled) continue;
++          const s = scheduler({notificationsEnabled: true, restMode: mode});
++          await s.scheduleFrontCheckReminder(interval);
++          const step = 24 % interval === 0 ? interval : 24;
++          const expected = [];
++          for (let hour = 0; hour < 24; hour++) {
++            if (((hour - local.getHours() + 24) % 24) % step !== 0) continue;
++            const minute = hour * 60 + local.getMinutes();
++            const start = rest.clockMinutes(mode.start);
++            const end = rest.clockMinutes(mode.end);
++            const quiet = mode.enabled && (start < end ? minute >= start && minute < end : minute >= start || minute < end);
++            if (!quiet) expected.push(hour);
++          }
++          const dates = s.scheduled.map(n => new Date(n.trigger.timestamp));
++          const label = `${zone} ${value} ${interval}h ${JSON.stringify(mode)}`;
++          assert.deepEqual(dates.map(d => d.getHours()).sort((a, b) => a - b), expected, label);
++          assert.equal(new Set(s.scheduled.map(n => n.notification.id)).size, dates.length, label);
++          for (const {trigger} of s.scheduled) {
++            const date = new Date(trigger.timestamp);
++            assert.ok(trigger.timestamp > now, label);
++            assert.ok(trigger.timestamp < now + 3 * 86400000, label);
++            assert.equal(date.getMinutes(), local.getMinutes(), label);
++            assert.equal(date.getSeconds(), local.getSeconds(), label);
++            assert.equal(trigger.timestamp, nextByHour.get(date.getHours()), label);
++            assert.equal(trigger.repeatFrequency, 'daily', label);
++            assert.equal(rest.isResting(mode, trigger.timestamp), false, label);
++          }
++        }
++      }
++    }
++  } finally {
++    Date.now = originalNow;
++    process.env.TZ = originalZone;
++  }
++});
++
++test('a nonexistent iOS front-check slot waits for its real clock time without losing the daily series', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-08T01:30:00-05:00');
++  try {
++    for (const mode of [night, {...night, start: '03:00', end: '04:00'}, {...night, start: '04:00', end: '05:00'}]) {
++      const s = scheduler({notificationsEnabled: true, restMode: mode});
++      await s.scheduleFrontCheckReminder(1);
++      const atTwo = s.scheduled.filter(n => new Date(n.trigger.timestamp).getHours() === 2);
++      const quiet = rest.isResting(mode, at('2026-03-09T02:30:00-04:00'));
++      assert.equal(atTwo.length, quiet ? 0 : 1);
++      if (!quiet) assert.equal(atTwo[0].trigger.timestamp, at('2026-03-09T02:30:00-04:00'));
++      const atThree = s.scheduled.filter(n => new Date(n.trigger.timestamp).getHours() === 3);
++      assert.equal(atThree.length, rest.isResting(mode, at('2026-03-08T03:30:00-04:00')) ? 0 : 1);
++    }
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('front checks cancel stale triggers for invalid imported intervals', async () => {
++  for (const os of ['ios', 'android']) {
++    for (const interval of [NaN, Infinity, -Infinity, -1, 0, 0.5, 1.5]) {
++      const s = scheduler({notificationsEnabled: true, restMode: night}, os);
++      await s.scheduleFrontCheckReminder(interval);
++      assert.equal(s.scheduled.length, 0);
++      assert.ok(s.cancelled.includes('ps-front-check'));
++      assert.ok(s.cancelled.includes('ps-front-check-'));
++    }
++  }
++});
++
++test('planner filters the alert time, restores reminders, and cancels when notifications are disabled', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-10-25T12:00:00');
++  try {
++    const settings = {notificationsEnabled: true, restMode: night};
++    const s = scheduler(settings);
++    const planner = {
++      appointments: [
++        {id: 'early', title: 'Early', time: at('2026-10-26T08:30:00'), reminderMinutesBefore: 60},
++        {id: 'late', title: 'Late', time: at('2026-10-26T22:30:00'), reminderMinutesBefore: 60},
++      ],
++      reminders: [{id: 'daily', title: 'Daily', enabled: true, times: ['07:00', '09:00'], createdAt: Date.now()}],
++    };
++    await s.reschedulePlannerNotifications(planner);
++    assert.deepEqual(s.scheduled.map(n => n.notification.id), ['ps-plan-appt-late', 'ps-plan-rem-daily-1']);
++    settings.restMode = {...night, enabled: false};
++    s.scheduled.length = 0;
++    await s.reschedulePlannerNotifications(planner);
++    assert.equal(s.scheduled.length, 4);
++    settings.notificationsEnabled = false;
++    s.scheduled.length = 0;
++    await s.reschedulePlannerNotifications(planner);
++    await s.scheduleFrontCheckReminder(1);
++    assert.equal(s.scheduled.length, 0);
++    assert.ok(s.cancelled.includes('ps-plan-appt-'));
++    assert.ok(s.cancelled.includes('ps-plan-rem-'));
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('daily and weekly reminder series survive a first occurrence suppressed by DST', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-07T12:00:00-05:00');
++  try {
++    for (const os of ['ios', 'android']) {
++      for (const [repeat, expected] of [['daily', '2026-03-09T02:30:00-04:00'], ['weekly', '2026-03-15T02:30:00-04:00']]) {
++        const settings = {notificationsEnabled: true, restMode: {...night, start: '03:00', end: '04:00'}};
++        const s = scheduler(settings, os);
++        await s.reschedulePlannerNotifications({appointments: [], reminders: [{
++          id: 'gap', title: 'Gap', enabled: true, repeat, times: ['02:30'], createdAt: at('2026-03-01T00:00:00-05:00'),
++        }]});
++        assert.equal(s.scheduled.length, 1, `${os} ${repeat}`);
++        assert.equal(s.scheduled[0].trigger.timestamp, at(expected));
++        assert.equal(s.scheduled[0].trigger.repeatFrequency, repeat);
++      }
++    }
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('recurring appointments search by alert time while quiet one-offs remain skipped', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-07T12:00:00-05:00');
++  try {
++    for (const [repeat, expected] of [['daily', '2026-03-09T02:30:00-04:00'], ['weekly', '2026-03-15T02:30:00-04:00']]) {
++      const s = scheduler({notificationsEnabled: true, restMode: {...night, start: '01:00', end: '02:00'}});
++      await s.reschedulePlannerNotifications({reminders: [], appointments: [
++        {id: 'repeat', title: 'Repeat', repeat, time: at('2026-03-01T03:30:00-05:00'), reminderMinutesBefore: 60},
++        {id: 'once', title: 'Once', time: at('2026-03-08T03:30:00-04:00'), reminderMinutesBefore: 60},
++      ]});
++      assert.deepEqual(s.scheduled.map(n => n.notification.id), ['ps-plan-appt-repeat']);
++      assert.equal(s.scheduled[0].trigger.timestamp, at(expected));
++      assert.equal(s.scheduled[0].trigger.repeatFrequency, repeat);
++    }
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('permanently quiet native repeats have a bounded search', async () => {
++  const s = scheduler({notificationsEnabled: true, restMode: night});
++  await s.reschedulePlannerNotifications({appointments: [], reminders: [{
++    id: 'quiet', title: 'Quiet', enabled: true, repeat: 'daily', times: ['23:00'], createdAt: at('2026-01-01T00:00:00-05:00'),
++  }]});
++  assert.equal(s.scheduled.length, 0);
++  assert.ok(s.occurrenceCalls.length <= 375);
++});
++
++test('reminder clocks survive anchors created on the spring-forward date', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-08T12:00:00-04:00');
++  try {
++    for (const [repeat, expected] of [['daily', '2026-03-09T02:30:00-04:00'], ['weekly', '2026-03-15T02:30:00-04:00']]) {
++      const s = scheduler({notificationsEnabled: true, restMode: {...night, start: '03:00', end: '04:00'}});
++      await s.reschedulePlannerNotifications({appointments: [], reminders: [{
++        id: 'anchor', title: 'Anchor', enabled: true, repeat, times: ['02:30'], createdAt: Date.now(),
++      }]});
++      assert.equal(s.scheduled.length, 1);
++      assert.equal(s.scheduled[0].trigger.timestamp, at(expected));
++      assert.equal(s.scheduled[0].trigger.repeatFrequency, repeat);
++    }
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('an allowed normalized occurrence does not move the native series clock', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-07T12:00:00-05:00');
++  try {
++    for (const [start, end, repeats] of [['04:00', '05:00', true], ['22:00', '03:00', false]]) {
++      const settings = {notificationsEnabled: true, restMode: {...night, start, end}};
++      const s = scheduler(settings);
++      await s.reschedulePlannerNotifications({appointments: [], reminders: [{
++        id: 'clock', title: 'Clock', enabled: true, repeat: 'daily', times: ['02:30'], createdAt: at('2026-03-01T00:00:00-05:00'),
++      }]});
++      assert.equal(s.scheduled[0].trigger.timestamp, at('2026-03-08T03:30:00-04:00'));
++      assert.equal(s.scheduled[0].trigger.repeatFrequency, undefined);
++      assert.equal(s.scheduled.length, repeats ? 2 : 1);
++      if (repeats) {
++        assert.equal(s.scheduled[1].trigger.timestamp, at('2026-03-09T02:30:00-04:00'));
++        assert.equal(s.scheduled[1].trigger.repeatFrequency, 'daily');
++      }
++      assert.ok(s.occurrenceCalls.length <= 375);
++    }
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('the bounded search preserves future start dates and rejects invalid imported clocks', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-07T12:00:00-05:00');
++  try {
++    const s = scheduler({notificationsEnabled: true, restMode: night});
++    const start = at('2027-06-01T00:00:00-04:00');
++    await s.reschedulePlannerNotifications({appointments: [
++      {id: 'future', title: 'Future', repeat: 'daily', time: at('2027-06-01T09:00:00-04:00'), reminderMinutesBefore: 60},
++    ], reminders: [
++      {id: 'future', title: 'Future', enabled: true, repeat: 'daily', times: ['09:00'], startDate: start, createdAt: Date.now()},
++      {id: 'invalid', title: 'Invalid', enabled: true, repeat: 'daily', times: ['25:00', '12:60'], createdAt: Date.now()},
++    ]});
++    assert.deepEqual(s.scheduled.map(n => n.trigger.timestamp), [at('2027-06-01T08:00:00-04:00'), at('2027-06-01T09:00:00-04:00')]);
++  } finally {
++    Date.now = originalNow;
++  }
++});
++
++test('appointment alert offsets cannot shift the native repeat clock or weekday', async () => {
++  const originalNow = Date.now;
++  Date.now = () => at('2026-03-07T12:00:00-05:00');
++  try {
++    for (const os of ['ios', 'android']) {
++      for (const [repeat, date] of [['daily', '2026-03-09'], ['weekly', '2026-03-15']]) {
++        const s = scheduler({notificationsEnabled: true, restMode: {...night, start: '01:00', end: '02:00'}}, os);
++        await s.reschedulePlannerNotifications({reminders: [], appointments: [{
++          id: 'offset', title: 'Offset', repeat, time: at('2026-03-01T03:30:00-05:00'), reminderMinutesBefore: 180,
++        }]});
++        assert.equal(s.scheduled.length, 2);
++        assert.equal(s.scheduled[0].trigger.timestamp, at('2026-03-07T23:30:00-05:00'));
++        assert.equal(s.scheduled[0].trigger.repeatFrequency, undefined);
++        assert.equal(s.scheduled[1].trigger.timestamp, at(`${date}T00:30:00-04:00`));
++        assert.equal(s.scheduled[1].trigger.repeatFrequency, repeat);
++      }
++    }
++  } finally {
++    Date.now = originalNow;
++  }
++});
+diff --git a/scripts/restore-settings.test.js b/scripts/restore-settings.test.js
+new file mode 100644
+index 0000000..a18c686
+--- /dev/null
++++ b/scripts/restore-settings.test.js
+@@ -0,0 +1,114 @@
++// Run with: node --test scripts/restore-settings.test.js
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const {test} = require('node:test');
++const vm = require('node:vm');
++const babel = require('@babel/core');
++
++const filename = path.resolve(__dirname, '../src/import/restore.ts');
++const {code: outputText} = babel.transformSync(fs.readFileSync(filename, 'utf8'), {
++  filename, presets: ['module:@react-native/babel-preset'], babelrc: false, configFile: false,
++});
++
++// Exercise the public restore entry point with native I/O replaced by memory.
++async function restore(current, incoming, restoreIsBundle, importMode, selection = {settings: true}) {
++  const data = {_meta: {app: 'Plural Star'}, ...incoming};
++  let saved = current;
++  let writes = 0;
++  let confirm;
++  let done = false;
++  const errors = [];
++  const mocks = {
++    'react-native': {Alert: {alert: (_title, _message, buttons) => { confirm = buttons[1].onPress; }}},
++    'react-native-blob-util': {fs: {
++      dirs: {CacheDir: '/cache'},
++      readFile: async () => JSON.stringify(data),
++      exists: async () => false,
++    }},
++    '../storage': {KEYS: {settings: 'settings'}, store: {
++      get: async key => { assert.equal(key, 'settings'); return current; },
++      set: async (key, value) => {
++        assert.equal(key, 'settings');
++        saved = JSON.parse(JSON.stringify(value));
++        writes++;
++      },
++    }},
++    './zipBundle': {importZipBundle: async () => ({data})},
++    './detect': {isNativeBackup: () => true, looksLikeOurcana: () => false, looksLikeMultiplicity: () => false, looksLikeSP: () => false, looksLikeOctocon: () => false},
++    './restoreCommon': {},
++    '../utils/log': {},
++    '../utils/mediaMigrations': {},
++    './ourcana': {}, './multiplicity': {}, './simplyPlural': {}, './octocon': {},
++    './importNames': {}, './importError': {importErrorText: e => {throw e;}}, '../i18n/i18n': {}, '../utils': {},
++    '../utils/mediaUtils': {}, '../utils/concurrency': {}, './progress': {},
++    './convert': {}, './spApi': {},
++  };
++  const context = {
++    exports: {},
++    require: name => {
++      if (name.startsWith('@babel/runtime/helpers/')) return require(name);
++      assert.ok(Object.hasOwn(mocks, name), `Unexpected import: ${name}`);
++      return mocks[name];
++    },
++    setTimeout: () => 0,
++  };
++  vm.runInNewContext(outputText, context, {filename});
++  context.exports.handleRestore({
++    restorePath: restoreIsBundle ? '/backup.zip' : '/backup.json',
++    restorePreview: true, restoreIsBundle, importMode, restoreSel: selection,
++    setRestoring: () => {}, setRestoreProgress: () => {},
++    setRestoreDone: value => { done = value; },
++    setRestoreError: error => errors.push(error),
++    t: key => key, onDataImported: () => {}, history: [],
++  });
++  assert.equal(typeof confirm, 'function');
++  await confirm();
++  assert.deepEqual(errors, []);
++  assert.equal(done, true);
++  return {saved, writes};
++}
++
++for (const bundle of [false, true]) {
++  for (const mode of ['overwrite', 'update']) {
++    const label = `${bundle ? 'ZIP' : 'JSON'} / ${mode}`;
++    for (const [name, current, importedBackground, expected] of [
++      ['keeps local background when omitted', {backgroundImage: 'local.jpg'}, {}, 'local.jpg'],
++      ['ignores foreign background', {backgroundImage: 'local.jpg'}, {backgroundImage: 'foreign.jpg'}, 'local.jpg'],
++      ['keeps solid background', {}, {backgroundImage: 'foreign.jpg'}, undefined],
++      ['handles missing local settings', null, {backgroundImage: 'foreign.jpg'}, undefined],
++    ]) {
++      test(`${label}: ${name}`, async () => {
++        const local = current && {...current, customMoods: ['local mood'], lightMode: false};
++        const incoming = {settings: {...importedBackground, lightMode: true, customMoods: ['backup mood']}};
++        const original = JSON.stringify({local, incoming});
++        const {saved, writes} = await restore(local, incoming, bundle, mode);
++        assert.equal(writes, 1);
++        assert.equal(saved.backgroundImage, expected);
++        assert.equal(saved.lightMode, true);
++        assert.deepEqual(saved.customMoods, local?.customMoods || []);
++        assert.equal(JSON.stringify({local, incoming}), original);
++      });
++    }
++    test(`${label}: restores selected moods with settings`, async () => {
++      const {saved} = await restore({backgroundImage: 'local.jpg'}, {
++        settings: {lightMode: true}, customMoods: ['restored mood'],
++      }, bundle, mode, {settings: true, moods: true});
++      assert.equal(saved.backgroundImage, 'local.jpg');
++      assert.equal(saved.lightMode, true);
++      assert.deepEqual(saved.customMoods, ['restored mood']);
++    });
++    test(`${label}: moods-only restore keeps other local settings`, async () => {
++      const {saved} = await restore({backgroundImage: 'local.jpg', lightMode: false}, {
++        settings: {backgroundImage: 'foreign.jpg', lightMode: true, customMoods: ['restored mood']},
++      }, bundle, mode, {moods: true});
++      assert.deepEqual(saved, {backgroundImage: 'local.jpg', lightMode: false, customMoods: ['restored mood']});
++    });
++    test(`${label}: unselected settings are not written`, async () => {
++      const {writes} = await restore({backgroundImage: 'local.jpg'}, {
++        settings: {backgroundImage: 'foreign.jpg'},
++      }, bundle, mode, {});
++      assert.equal(writes, 0);
++    });
++  }
++}
+diff --git a/src/app/AppBackground.tsx b/src/app/AppBackground.tsx
+new file mode 100644
+index 0000000..0b91266
+--- /dev/null
++++ b/src/app/AppBackground.tsx
+@@ -0,0 +1,21 @@
++import React, {useMemo} from 'react';
++import {View} from 'react-native';
++import {BackgroundImage} from '../components/BackgroundImage';
++import {useAppStore} from '../store/appStore';
++import {ThemeProvider, useTheme} from '../themeContext';
++import {backgroundImageUri} from '../utils/backgroundImage';
++
++// Only screen canvases are transparent; sheets, setup and the lock screen keep
++// their normal palette. Profile themes can still supply their own solid canvas.
++export function AppBackground({children}: {children: React.ReactNode}) {
++  const theme = useTheme();
++  const filename = useAppStore(s => s.appSettings.backgroundImage);
++  const hasImage = !!backgroundImageUri(filename);
++  const screenTheme = useMemo(() => ({...theme, canvas: hasImage ? 'transparent' : theme.bg}), [theme, hasImage]);
++  return (
++    <View style={{flex: 1, backgroundColor: theme.bg}}>
++      <BackgroundImage filename={filename} theme={theme} />
++      <ThemeProvider value={screenTheme}>{children}</ThemeProvider>
++    </View>
++  );
++}
+diff --git a/src/app/AppModals.tsx b/src/app/AppModals.tsx
+index 12fb403..83de628 100644
+--- a/src/app/AppModals.tsx
++++ b/src/app/AppModals.tsx
+@@ -4,7 +4,7 @@ import {SetFrontModal, SetStatusModal, EditFrontDetailModal, MemberModal, Journa
+ import {ImageCropHost} from '../components/ImageCropModal';
+ import {useAppStore} from '../store/appStore';
+ import {useUiStore} from '../store/uiStore';
+-import {saveSystem, savePalettes, selectPalette, updateFront, updateFrontDetails, saveMember, deleteMember, saveEntry, saveSettingsWithSelf} from '../store/actions';
++import {changeBackgroundImage, saveSystem, savePalettes, selectPalette, updateFront, updateFrontDetails, saveMember, deleteMember, saveEntry, saveSettingsWithSelf} from '../store/actions';
+ import {reportSaveError} from '../utils/saveError';
+ 
+ export function AppModals({isSinglet, selfMember}: {isSinglet: boolean; selfMember: Member | undefined}) {
+@@ -74,6 +74,7 @@ export function AppModals({isSinglet, selfMember}: {isSinglet: boolean; selfMemb
+         onSaveSettings={async s => {await saveSettingsWithSelf(s); ui.closeSystem();}}
+         onSavePalettes={savePalettes}
+         onSelectPalette={selectPalette}
++        onChangeBackground={changeBackgroundImage}
+         onOpenProfile={() => { ui.closeSystem(); ui.openSystemProfile(); }}
+         onClose={ui.closeSystem} />
+       <SystemProfileModal visible={ui.systemProfileVisible && !isSinglet} system={system}
+diff --git a/src/app/TabHost.tsx b/src/app/TabHost.tsx
+index d433b7a..566be68 100644
+--- a/src/app/TabHost.tsx
++++ b/src/app/TabHost.tsx
+@@ -5,6 +5,7 @@ import {TabActiveContext, createTabActiveSources} from '../hooks/useTabActive';
+ import {useUiStore} from '../store/uiStore';
+ import {log} from '../utils/log';
+ import {registerTabControl} from './navigation';
++import {useExtraCustomization} from '../mods/extraCustomization';
+ 
+ export type TabMemory = {tab: Tab; mounted: Tab[]};
+ 
+@@ -16,6 +17,7 @@ const FrozenTab = React.memo(
+ );
+ 
+ export function TabHost({isSinglet, screens, memory}: {isSinglet: boolean; screens: Record<Tab, React.ReactNode>; memory: React.RefObject<TabMemory>}) {
++  const extra = useExtraCustomization();
+   const [tab, setTab] = useState<Tab>(memory.current.tab);
+   const [shownTab, setShownTab] = useState<Tab>(memory.current.tab);
+   const [mountedTabs, setMountedTabs] = useState<Tab[]>(memory.current.mounted);
+@@ -31,6 +33,7 @@ export function TabHost({isSinglet, screens, memory}: {isSinglet: boolean; scree
+       setShownTab(id);
+     });
+   }, []);
++  useEffect(() => { if (extra.enabled && extra.hiddenTabs.includes(tab)) goTab('front'); }, [extra, tab, goTab]);
+   useEffect(() => { registerTabControl({goTab, currentTab: () => tabRef.current}); return () => registerTabControl(null); }, [goTab]);
+   const onReselectHub = useUiStore(s => s.reselectHub);
+   useEffect(() => { memory.current = {tab: shownTab, mounted: mountedTabs}; }, [memory, shownTab, mountedTabs]);
+diff --git a/src/app/startup/loadAll.ts b/src/app/startup/loadAll.ts
+index 04e941a..2adbf42 100644
+--- a/src/app/startup/loadAll.ts
++++ b/src/app/startup/loadAll.ts
+@@ -11,6 +11,7 @@ import {clearAllMedia} from '../../utils/mediaFiles';
+ import {NetworkManager} from '../../network/NetworkManager';
+ import {CloudServices} from '../../cloud/cloudPlatform';
+ import {clearFrontNotification} from '../../services/frontNotification';
++import {syncNotificationSettings} from '../../services/restMode';
+ import {cancelMedicalReminders, reschedulePlannerNotifications} from '../../services/reminders';
+ import {waitForProtectedData} from '../../services/LiveActivityService';
+ import {useAppStore} from '../../store/appStore';
+@@ -267,6 +268,7 @@ export function createStartup(onFirstRun: () => void): Startup {
+       if (!keep(KEYS.journalTemplates, useAppStore.getState().journalTemplates)) setJournalTemplates(loadedInto(KEYS.journalTemplates, jourTemplates || []));
+       if (!keep(KEYS.share, useAppStore.getState().shareSettings)) setShareSettings(loadedInto(KEYS.share, share || DEFAULT_SHARE));
+       const settingsKept = loadedSettings === parsedSettings && keep(KEYS.settings, useAppStore.getState().appSettings);
++      await syncNotificationSettings(settingsKept ? useAppStore.getState().appSettings : loadedSettings);
+       if (!settingsKept) setAppSettings(loadedInto(KEYS.settings, loadedSettings));
+       if (!keep(KEYS.groups, useAppStore.getState().groups)) setGroups(loadedInto(KEYS.groups, grps || []));
+       if (!keep(KEYS.palettes, useAppStore.getState().palettes)) setPalettes(loadedInto(KEYS.palettes, savedPalettes || []));
+diff --git a/src/app/useAppTheme.ts b/src/app/useAppTheme.ts
+index c8460cc..e9f1e24 100644
+--- a/src/app/useAppTheme.ts
++++ b/src/app/useAppTheme.ts
+@@ -1,3 +1,4 @@
++import {applyExtraColors, useExtraCustomization} from '../mods/extraCustomization';
+ import {useEffect, useMemo, useState} from 'react';
+ import {setAppTextFont} from '../components/AppText';
+ import {setTerminologyOverrides, setTierNameOverrides} from '../i18n/terminology';
+@@ -7,6 +8,7 @@ import {fontChoiceOf, setDateOrder} from '../utils';
+ import type {AppSettings} from '../utils';
+ 
+ export const useAppTheme = (appSettings: AppSettings, palettes: CustomPalette[], activePaletteId: string): ThemeColors => {
++  const extra = useExtraCustomization();
+   const [overridesTick, setOverridesTick] = useState(0);
+   useEffect(() => { setTerminologyOverrides(appSettings.terminology); setOverridesTick(n => n + 1); }, [appSettings.terminology]);
+   useEffect(() => { setTierNameOverrides(appSettings.tierNames); setOverridesTick(n => n + 1); }, [appSettings.tierNames]);
+@@ -22,5 +24,8 @@ export const useAppTheme = (appSettings: AppSettings, palettes: CustomPalette[],
+     const pal = allPals.find(p => p.id === activePaletteId) || BUILTIN_PALETTES[0];
+     return {...deriveTheme(pal.bg, pal.accent, pal.text, pal.mid), textScale: appSettings.textScale || 1};
+   }, [activePaletteId, palettes, appSettings.textScale]);
+-  return useMemo(() => ({...paletteTheme, overridesTick}), [paletteTheme, overridesTick]);
++  return useMemo(() => {
++    const theme = {...paletteTheme, overridesTick};
++    return applyExtraColors(theme, extra);
++  }, [paletteTheme, overridesTick, extra]);
+ };
+diff --git a/src/cloud/destructiveGuard.ts b/src/cloud/destructiveGuard.ts
+index 4d5a664..dc39973 100644
+--- a/src/cloud/destructiveGuard.ts
++++ b/src/cloud/destructiveGuard.ts
+@@ -1,5 +1,6 @@
+ import {Alert, AlertButton, AlertOptions} from 'react-native';
+ import i18n from '../i18n/i18n';
++import {modPreferences} from '../mods/modPreferences';
+ import {CloudServices} from './cloudPlatform';
+ 
+ const EXEMPT_TITLE_KEYS = [
+@@ -38,6 +39,10 @@ export const installDestructiveGuard = (): void => {
+       original(title, message, buttons, options);
+       return;
+     }
++    if (modPreferences.getSnapshot().singleConfirm) {
++      original(title, [message, i18n.t('network.cloudConfirmMsg')].filter(Boolean).join('\n\n'), buttons, options);
++      return;
++    }
+     const wrapped = buttons.map(b => {
+       if (b.style !== 'destructive') return b;
+       const originalPress = b.onPress as ((v?: unknown) => void) | undefined;
+diff --git a/src/components/AppHeader.tsx b/src/components/AppHeader.tsx
+index 8d3035e..8c3de35 100644
+--- a/src/components/AppHeader.tsx
++++ b/src/components/AppHeader.tsx
+@@ -6,12 +6,16 @@ import {useTranslation} from 'react-i18next';
+ import {AccentText} from './AccentText';
+ import {Fonts, readableAccent} from '../theme';
+ import {useTheme} from '../themeContext';
++import {useExtraCustomization} from '../mods/extraCustomization';
++import {useModPreferences} from '../mods/modPreferences';
+ 
+ const HIT_SLOP = {top: 8, bottom: 8, left: 8, right: 8};
+ 
+ export const AppHeader = ({systemName, canLock, onLock, onOpenSettings, onOpenProfile}: {systemName: string; canLock: boolean; onLock: () => void; onOpenSettings: () => void; onOpenProfile?: () => void}) => {
+   const {t} = useTranslation();
+   const C = useTheme();
++  const extra = useExtraCustomization();
++  const {hideLockIcon} = useModPreferences();
+   const insets = useSafeAreaInsets();
+   const title = (
+     <AccentText
+@@ -25,7 +29,7 @@ export const AppHeader = ({systemName, canLock, onLock, onOpenSettings, onOpenPr
+   return (
+     <View style={{backgroundColor: C.bg, paddingTop: Platform.OS === 'ios' ? Math.max(insets.top - 6, 0) : Math.max(StatusBar.currentHeight || 0, insets.top || 0, 28)}}>
+       <View style={[styles.header, {borderBottomColor: C.border, backgroundColor: C.bg}]}>
+-        {onOpenProfile ? (
++        {extra.enabled && extra.hideSystemName ? <View style={styles.titleBox} /> : onOpenProfile ? (
+           <TouchableOpacity
+             onPress={onOpenProfile}
+             activeOpacity={0.7}
+@@ -39,7 +43,7 @@ export const AppHeader = ({systemName, canLock, onLock, onOpenSettings, onOpenPr
+           <View style={styles.titleBox}>{title}</View>
+         )}
+         <View style={styles.headerRight} accessibilityRole="toolbar" accessibilityLabel={t('a11y.toolbar')}>
+-          <TouchableOpacity
++          {(!hideLockIcon || canLock) && <TouchableOpacity
+             onPress={onLock}
+             disabled={!canLock}
+             activeOpacity={canLock ? 0.7 : 1}
+@@ -49,7 +53,7 @@ export const AppHeader = ({systemName, canLock, onLock, onOpenSettings, onOpenPr
+             hitSlop={HIT_SLOP}
+             style={styles.settingsBtn}>
+             <Text style={[styles.settingsIcon, {color: canLock ? C.dim : C.muted, opacity: canLock ? 1 : 0.35}]} maxFontSizeMultiplier={1.2} allowFontScaling={false} importantForAccessibility="no" accessibilityElementsHidden>🔒</Text>
+-          </TouchableOpacity>
++          </TouchableOpacity>}
+           <TouchableOpacity onPress={onOpenSettings} activeOpacity={0.7} accessibilityRole="button" accessibilityLabel={t('a11y.settings')} hitSlop={HIT_SLOP} style={styles.settingsBtn}>
+             <Text style={[styles.settingsIcon, {color: C.dim}]} maxFontSizeMultiplier={1.2} allowFontScaling={false} importantForAccessibility="no" accessibilityElementsHidden>⚙</Text>
+           </TouchableOpacity>
+diff --git a/src/components/BackgroundImage.tsx b/src/components/BackgroundImage.tsx
+new file mode 100644
+index 0000000..5169cb4
+--- /dev/null
++++ b/src/components/BackgroundImage.tsx
+@@ -0,0 +1,17 @@
++import React from 'react';
++import {Image, StyleSheet, View} from 'react-native';
++import type {ThemeColors} from '../theme';
++import {backgroundImageUri} from '../utils/backgroundImage';
++
++export const BackgroundImage = ({filename, theme: T}: {filename?: string; theme: ThemeColors}) => {
++  const uri = backgroundImageUri(filename);
++  return (
++    <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
++      style={[StyleSheet.absoluteFill, {backgroundColor: T.bg}]}>
++      {uri && <>
++        <Image source={{uri}} resizeMode="cover" style={StyleSheet.absoluteFill} />
++        <View style={[StyleSheet.absoluteFill, {backgroundColor: T.bg, opacity: 0.78}]} />
++      </>}
++    </View>
++  );
++};
+diff --git a/src/components/PaletteColorField.tsx b/src/components/PaletteColorField.tsx
+new file mode 100644
+index 0000000..04d04b7
+--- /dev/null
++++ b/src/components/PaletteColorField.tsx
+@@ -0,0 +1,29 @@
++import React, {useState} from 'react';
++import {View, TouchableOpacity} from 'react-native';
++import {Text} from './AppText';
++import {ColorPickerModal} from './ColorPickerModal';
++import {fontScale} from '../theme';
++import type {ThemeColors} from '../theme';
++import {isValidHex, normalizeHex} from '../utils';
++
++export const PaletteColorField = ({label, value, onChange, T}: {label: string; value: string; onChange: (v: string) => void; T: ThemeColors}) => {
++  const fs = fontScale(T);
++  const [open, setOpen] = useState(false);
++  const valid = isValidHex(normalizeHex(value));
++  return (
++    <View style={{flex: 1}}>
++      <Text style={{fontSize: fs(9), letterSpacing: 1, textTransform: 'uppercase', color: T.dim, marginBottom: 4, fontWeight: '600'}}>{label}</Text>
++      <TouchableOpacity onPress={() => setOpen(true)} activeOpacity={0.7}
++        accessibilityRole="button" accessibilityLabel={label} accessibilityValue={{text: value}}
++        hitSlop={{top: 15, bottom: 15}} style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
++        <View style={{width: 20, height: 20, borderRadius: 4, backgroundColor: valid ? normalizeHex(value) : '#333', borderWidth: 1, borderColor: T.border}} />
++        <View style={{flex: 1, backgroundColor: T.surface, borderWidth: 1, borderColor: T.border, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5}}>
++          <Text style={{fontSize: fs(12), fontFamily: 'monospace', color: T.text}} numberOfLines={1}>{value}</Text>
++        </View>
++      </TouchableOpacity>
++      <ColorPickerModal visible={open} title={label} value={value}
++        onSave={hex => { onChange(hex); setOpen(false); }}
++        onClose={() => setOpen(false)} />
++    </View>
++  );
++};
+diff --git a/src/components/ProfilePalettePicker.tsx b/src/components/ProfilePalettePicker.tsx
+new file mode 100644
+index 0000000..bd2a1d5
+--- /dev/null
++++ b/src/components/ProfilePalettePicker.tsx
+@@ -0,0 +1,83 @@
++import React, {useState} from 'react';
++import {View, TouchableOpacity} from 'react-native';
++import {useTranslation} from 'react-i18next';
++import {Text} from './AppText';
++import {PaletteColorField} from './PaletteColorField';
++import {BUILTIN_PALETTES, fontScale, normalizeProfilePalette, sameProfilePalette, profileWindowTheme} from '../theme';
++import type {CustomPalette, ProfilePalette, ThemeColors} from '../theme';
++import {useAppStore} from '../store/appStore';
++
++interface Props {
++  T: ThemeColors;
++  value?: ProfilePalette;
++  onChange: (palette: ProfilePalette | undefined) => void;
++  legacyBackground?: boolean;
++}
++
++export const ProfilePalettePicker = ({T, value, onChange, legacyBackground = false}: Props) => {
++  const {t} = useTranslation();
++  const fs = fontScale(T);
++  const saved = useAppStore((s: {palettes: CustomPalette[]}) => s.palettes);
++  const [open, setOpen] = useState(false);
++  const palette = normalizeProfilePalette(value);
++  const choices = [...BUILTIN_PALETTES, ...saved].filter(p => normalizeProfilePalette(p));
++  const label = (p: typeof choices[number]) => p.id === '__dark__'
++    ? t('modal.paletteObsidian') : p.id === '__light__' ? t('modal.paletteSteel') : p.name;
++  const matched = palette ? choices.find(p => sameProfilePalette(p, palette)) : undefined;
++  const selectedLabel = matched ? label(matched) : palette ? t('profilePalette.custom')
++    : legacyBackground ? t('profilePalette.colorBackground') : t('profilePalette.appTheme');
++  const preview = profileWindowTheme(T, palette);
++  const swatches = (p: ProfilePalette) => (
++    <View style={{flexDirection: 'row', gap: 3}} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
++      {[p.bg, p.accent, p.text, p.mid].map((color, i) => (
++        <View key={i} style={{width: 16, height: 16, borderRadius: 4, backgroundColor: color, borderWidth: 1, borderColor: T.border}} />
++      ))}
++    </View>
++  );
++
++  return (
++    <View style={{marginBottom: 14}}>
++      <Text accessibilityRole="header" style={{fontSize: fs(12), fontWeight: '600', color: T.text, marginBottom: 6}}>{t('profilePalette.title')}</Text>
++      <Text style={{fontSize: fs(11), color: T.muted, marginBottom: 10}}>{t('profilePalette.hint')}</Text>
++      <TouchableOpacity onPress={() => setOpen(v => !v)} accessibilityRole="button"
++        accessibilityLabel={t('profilePalette.title')} accessibilityValue={{text: selectedLabel}} accessibilityState={{expanded: open}}
++        style={{flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12, borderRadius: 8, borderWidth: 1, borderColor: T.border, backgroundColor: T.surface}}>
++        {palette ? swatches(palette) : null}
++        <Text style={{flex: 1, fontSize: fs(13), color: T.text}}>{selectedLabel}</Text>
++        <Text style={{color: T.dim}} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">{open ? '▲' : '▼'}</Text>
++      </TouchableOpacity>
++      {open ? (
++        <View style={{gap: 8, marginTop: 8}}>
++          {[undefined, ...choices].map((p, i) => {
++            const selected = p ? !!palette && sameProfilePalette(palette, p) : !palette && !legacyBackground;
++            return (
++              <TouchableOpacity key={p?.id || `app-${i}`} onPress={() => {onChange(normalizeProfilePalette(p)); setOpen(false);}}
++                accessibilityRole="button" accessibilityLabel={p ? label(p) : t('profilePalette.appTheme')} accessibilityState={{selected}}
++                style={{flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12, borderRadius: 8, borderWidth: 1, borderColor: selected ? T.accent : T.border, backgroundColor: T.surface}}>
++                {p ? swatches(p) : null}
++                <Text style={{flex: 1, fontSize: fs(13), color: T.text}}>{p ? label(p) : t('profilePalette.appTheme')}</Text>
++                {selected ? <Text style={{color: T.accent}} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">✓</Text> : null}
++              </TouchableOpacity>
++            );
++          })}
++        </View>
++      ) : null}
++      {palette ? (
++        <>
++          <View style={{flexDirection: 'row', gap: 12, marginTop: 14}}>
++            <PaletteColorField label={t('modal.palBg')} value={palette.bg} onChange={bg => onChange({...palette, bg})} T={T} />
++            <PaletteColorField label={t('modal.palAccent')} value={palette.accent} onChange={accent => onChange({...palette, accent})} T={T} />
++          </View>
++          <View style={{flexDirection: 'row', gap: 12, marginTop: 14}}>
++            <PaletteColorField label={t('modal.palText')} value={palette.text} onChange={text => onChange({...palette, text})} T={T} />
++            <PaletteColorField label={t('modal.palMid')} value={palette.mid} onChange={mid => onChange({...palette, mid})} T={T} />
++          </View>
++          <View style={{marginTop: 14, padding: 14, backgroundColor: preview.bg, borderRadius: 10, borderWidth: 1, borderColor: preview.border}}>
++            <Text style={{fontSize: fs(14), color: preview.accent, fontWeight: '600'}}>{t('profilePalette.preview')}</Text>
++            <Text style={{fontSize: fs(12), color: preview.text, marginTop: 6}}>{t('profilePalette.previewText')}</Text>
++          </View>
++        </>
++      ) : null}
++    </View>
++  );
++};
+diff --git a/src/components/SystemProfileCard.tsx b/src/components/SystemProfileCard.tsx
+index 0aa0893..d0970a9 100644
+--- a/src/components/SystemProfileCard.tsx
++++ b/src/components/SystemProfileCard.tsx
+@@ -1,14 +1,17 @@
++import {useModPreferences} from '../mods/modPreferences';
+ import React from 'react';
+ import {View, ScrollView, StyleSheet, Image} from 'react-native';
+ import {Text} from './AppText';
+ import {useTranslation} from 'react-i18next';
+ import {RichText} from './MarkdownRenderer';
+ import {getInitials} from '../utils';
+-import {fontScale, initialOn} from '../theme';
+-import {useTheme} from '../themeContext';
++import {fontScale, initialOn, profileWindowTheme, normalizeProfilePalette} from '../theme';
++import type {ProfilePalette} from '../theme';
++import {ThemeProvider, useTheme} from '../themeContext';
+ 
+ interface Props {
+   name: string;
++  palette?: ProfilePalette;
+   description?: string;
+   avatar?: string;
+   banner?: string;
+@@ -17,16 +20,19 @@ interface Props {
+   embedded?: boolean;
+ }
+ 
+-export const SystemProfileCard = ({name, description, avatar, banner, children, bottomInset = 0, embedded = false}: Props) => {
+-  const T = useTheme();
++export const SystemProfileCard = ({name, palette, description, avatar, banner, children, bottomInset = 0, embedded = false}: Props) => {
++  const {profilePalettes} = useModPreferences();
++  const baseT = useTheme();
++  const colored = profilePalettes && !!normalizeProfilePalette(palette);
++  const T = profileWindowTheme(baseT, profilePalettes ? palette : undefined);
+   const {t} = useTranslation();
+   const fs = fontScale(T);
+   const inner = (
+-    <>
++    <ThemeProvider value={T}>
+       {banner ? (
+         <Image source={{uri: banner}} accessibilityElementsHidden importantForAccessibility="no" style={{width: '100%', aspectRatio: 3}} resizeMode="cover" />
+       ) : null}
+-      <View style={{paddingHorizontal: embedded ? 0 : 16, paddingTop: banner || embedded ? 0 : 20}}>
++      <View style={{paddingHorizontal: embedded && !colored ? 0 : 16, paddingTop: banner || (embedded && !colored) ? 0 : 20}}>
+         <View style={{alignItems: 'center', marginTop: banner ? -36 : 0, marginBottom: 14}}>
+           {avatar ? (
+             <Image source={{uri: avatar}} accessibilityRole="image" accessibilityLabel={name || t('systemProfile.title')}
+@@ -53,11 +59,12 @@ export const SystemProfileCard = ({name, description, avatar, banner, children,
+         </View>
+         {children}
+       </View>
+-    </>
++    </ThemeProvider>
+   );
+-  if (embedded) return inner;
++  if (embedded && !colored) return inner;
++  if (embedded) return <View style={{backgroundColor: T.bg, borderRadius: 14, overflow: 'hidden', paddingBottom: 14}}>{inner}</View>;
+   return (
+-    <ScrollView style={{flex: 1}} contentContainerStyle={{paddingBottom: 24 + bottomInset}}>
++    <ScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{paddingBottom: 24 + bottomInset}}>
+       {inner}
+     </ScrollView>
+   );
+diff --git a/src/components/TabBar.tsx b/src/components/TabBar.tsx
+index 69a5e0e..318853a 100644
+--- a/src/components/TabBar.tsx
++++ b/src/components/TabBar.tsx
+@@ -5,6 +5,7 @@ import {useTranslation} from 'react-i18next';
+ import {AccentText} from './AccentText';
+ import {useTheme} from '../themeContext';
+ import {fontScale} from '../theme';
++import {useExtraCustomization} from '../mods/extraCustomization';
+ 
+ export type Tab = 'front' | 'members' | 'hub' | 'journal' | 'history';
+ 
+@@ -17,6 +18,7 @@ export const TabBar = React.memo(function TabBar({tab, isSinglet, onPressTab}: {
+   const {t} = useTranslation();
+   const insets = useSafeAreaInsets();
+   const C = useTheme();
++  const extra = useExtraCustomization();
+   const fs = fontScale(C);
+   const tabLabel = (id: Tab): string => {
+     if (isSinglet && id === 'front') return t('tabs.status');
+@@ -26,12 +28,12 @@ export const TabBar = React.memo(function TabBar({tab, isSinglet, onPressTab}: {
+   };
+   return (
+     <View style={[styles.tabBar, {backgroundColor: C.surface, borderTopColor: C.border}]} accessibilityRole="tablist" accessibilityLabel={t('a11y.mainNav')}>
+-      {TAB_IDS.map(id => (
++      {TAB_IDS.filter(id => !extra.enabled || !extra.hiddenTabs.includes(id)).map(id => (
+         <TouchableOpacity key={id} onPress={() => onPressTab(id)} activeOpacity={0.7} accessibilityRole="tab" accessibilityState={{selected: tab === id}} accessibilityLabel={tabLabel(id)} style={[styles.tabBtn, {paddingBottom: 8 + insets.bottom}]}>
+           <View style={{height: fs(24), justifyContent: 'center', marginBottom: 2}}>
+             <AccentText style={{color: tab === id ? C.accent : C.dim, fontSize: fs(18), lineHeight: fs(22), textAlign: 'center', includeFontPadding: false, textAlignVertical: 'center'}} maxFontSizeMultiplier={1.2}>{TAB_ICONS[id]}</AccentText>
+           </View>
+-          <AccentText style={[styles.tabLabel, {color: tab === id ? C.accent : C.dim, fontSize: Math.min(fs(9), 12), textAlign: 'center'}]} numberOfLines={2} maxFontSizeMultiplier={1.2}>{tabLabel(id)}</AccentText>
++          {(!extra.enabled || !extra.hideTabLabels) && <AccentText style={[styles.tabLabel, {color: tab === id ? C.accent : C.dim, fontSize: Math.min(fs(9), 12), textAlign: 'center'}]} numberOfLines={2} maxFontSizeMultiplier={1.2}>{tabLabel(id)}</AccentText>}
+         </TouchableOpacity>
+       ))}
+     </View>
+diff --git a/src/export/payload.ts b/src/export/payload.ts
+index f755ac9..4ea7f4c 100644
+--- a/src/export/payload.ts
++++ b/src/export/payload.ts
+@@ -45,6 +45,12 @@ export const buildExportBase = async (
+     }
+   }
+ 
++  // Background images are device-local and are not included in exports.
++  let exportSettings: AppSettings | undefined;
++  if (settings) {
++    const {backgroundImage: _backgroundImage, ...rest} = settings;
++    exportSettings = rest;
++  }
+   const membersForExport = members.map(({avatar: _a, banner: _b, ...rest}) => rest);
+ 
+   return {
+@@ -61,7 +67,7 @@ export const buildExportBase = async (
+     chatChannels: cat.chat ? (channels || []) : [],
+     chatCategories: cat.chat ? (chatCats || []) : [],
+     chatMessages: cat.chat ? chatMessages : {},
+-    settings: cat.settings ? (settings || undefined) : undefined,
++    settings: cat.settings ? exportSettings : undefined,
+     front: cat.frontHistory ? (front || undefined) : undefined,
+     palettes: cat.palettes ? (palettes || []) : [],
+     customMoods: cat.moods ? (settings?.customMoods || []) : [],
+diff --git a/src/hooks/useFrontNotifications.ts b/src/hooks/useFrontNotifications.ts
+index 77369c9..7ed3982 100644
+--- a/src/hooks/useFrontNotifications.ts
++++ b/src/hooks/useFrontNotifications.ts
+@@ -1,4 +1,5 @@
+-import {useEffect, useMemo, useRef} from 'react';
++import notifee from 'react-native-notify-kit';
++import {useEffect, useMemo, useRef, useState} from 'react';
+ import {AppState} from 'react-native';
+ import {FrontState, Member, AppSettings} from '../utils';
+ import {showFrontNotification, clearFrontNotification, scheduleFrontNotificationRefresh, cancelFrontNotificationRefresh, clearFrontDismissGuard} from '../services/frontNotification';
+@@ -6,9 +7,36 @@ import {scheduleFrontCheckReminder, cancelFrontCheckReminder} from '../services/
+ import {NetworkManager} from '../network/NetworkManager';
+ import {endFriendsActivity} from '../services/LiveActivityService';
+ import {friendNotifyLevel, isAcceptedFriend} from '../network/friendState';
++import {isResting, nextRestBoundary} from '../model/restMode';
+ import {log, logError} from '../utils/log';
+ 
+ export const useFrontNotifications = (front: FrontState | null, members: Member[], systemName: string, appSettings: AppSettings, loaded: boolean) => {
++  const [resting, setResting] = useState(() => isResting(appSettings.restMode));
++  const rest = appSettings.restMode;
++  const restSignature = `${rest?.enabled}|${rest?.start}|${rest?.end}`;
++  useEffect(() => {
++    if (!loaded) return;
++    let timer: ReturnType<typeof setTimeout>;
++    let previous: boolean | undefined;
++    const update = () => {
++      clearTimeout(timer);
++      const now = Date.now();
++      const quiet = isResting(rest, now);
++      setResting(quiet);
++      if (quiet && previous !== true) {
++        clearFrontNotification(false).then(() => notifee.cancelDisplayedNotifications()).catch(e => logError('notif', e));
++        endFriendsActivity().catch(e => logError('notif', e));
++      }
++      previous = quiet;
++      const boundary = nextRestBoundary(rest, now);
++      // Also recheck clock/timezone changes while foregrounded.
++      if (boundary !== null) timer = setTimeout(update, Math.min(60000, Math.max(1, boundary - now)));
++    };
++    update();
++    const sub = AppState.addEventListener('change', state => { if (state === 'active') update(); });
++    return () => { clearTimeout(timer); sub.remove(); };
++  }, [loaded, restSignature]);
++
+   const persistent = appSettings.persistentFrontNotif !== false;
+   const refreshMins = appSettings.notificationRefreshMinutes || 30;
+   const membersRef = useRef(members);
+@@ -16,16 +44,17 @@ export const useFrontNotifications = (front: FrontState | null, members: Member[
+   const namesSig = useMemo(() => members.map(m => `${m.id}|${m.name}`).join('\n'), [members]);
+ 
+   useEffect(() => {
++    if (!loaded) return;
+     clearFrontDismissGuard();
+-    if (!appSettings.notificationsEnabled || !persistent) endFriendsActivity().catch(e => logError('notif', e));
++    if (!appSettings.notificationsEnabled || !persistent || rest?.enabled) endFriendsActivity().catch(e => logError('notif', e));
+     NetworkManager.refreshGatewayRegistration();
+-  }, [appSettings.notificationsEnabled, persistent]);
++  }, [loaded, appSettings.notificationsEnabled, persistent, restSignature]);
+ 
+   useEffect(() => {
+     if (!loaded) return;
+     if (appSettings.notificationsEnabled && persistent) { showFrontNotification(front, membersRef.current, systemName).catch(e => log.error('notifications', 'notif error:', e)); }
+     else { clearFrontNotification().catch(e => log.error('notifications', 'clear notif error:', e)); }
+-  }, [loaded, front, namesSig, appSettings.notificationsEnabled, persistent, systemName]);
++  }, [loaded, front, namesSig, appSettings.notificationsEnabled, persistent, systemName, resting, restSignature]);
+ 
+   useEffect(() => {
+     let last: string | null = null;
+@@ -39,13 +68,13 @@ export const useFrontNotifications = (front: FrontState | null, members: Member[
+       last = sig;
+     });
+     return () => { if (debounce) clearTimeout(debounce); unsub(); };
+-  }, [front, namesSig, appSettings.notificationsEnabled, persistent, systemName]);
++  }, [front, namesSig, appSettings.notificationsEnabled, persistent, systemName, resting, restSignature]);
+ 
+   useEffect(() => {
+     if (!front || !appSettings.notificationsEnabled || !persistent) return;
+     const interval = setInterval(() => { showFrontNotification(front, membersRef.current, systemName).catch(e => log.error('notifications', 'notif refresh error:', e)); }, 5 * 60 * 1000);
+     return () => clearInterval(interval);
+-  }, [front, namesSig, appSettings.notificationsEnabled, persistent, systemName]);
++  }, [front, namesSig, appSettings.notificationsEnabled, persistent, systemName, resting, restSignature]);
+ 
+   const frontNotifRef = useRef({front, members, systemName, enabled: appSettings.notificationsEnabled && persistent, refreshMins});
+   frontNotifRef.current = {front, members, systemName, enabled: appSettings.notificationsEnabled && persistent, refreshMins};
+@@ -61,19 +90,21 @@ export const useFrontNotifications = (front: FrontState | null, members: Member[
+   }, []);
+ 
+   useEffect(() => {
++    if (!loaded) return;
+     const interval = appSettings.frontCheckInterval || 0;
+     if (!appSettings.notificationsEnabled || interval <= 0) {
+       cancelFrontCheckReminder().catch(e => log.error('notifications', 'front-check cancel error:', e));
+     } else {
+       scheduleFrontCheckReminder(interval, appSettings.accountMode === 'singlet').catch(e => log.error('notifications', 'front-check schedule error:', e));
+     }
+-  }, [appSettings.frontCheckInterval, appSettings.notificationsEnabled, appSettings.accountMode]);
++  }, [loaded, appSettings.frontCheckInterval, appSettings.notificationsEnabled, appSettings.accountMode, restSignature]);
+ 
+   useEffect(() => {
++    if (!loaded) return;
+     if (!front || !appSettings.notificationsEnabled || !persistent || refreshMins <= 0) {
+       cancelFrontNotificationRefresh().catch(e => log.error('notifications', 'notif refresh cancel error:', e));
+     } else {
+       scheduleFrontNotificationRefresh(front, frontNotifRef.current.members, refreshMins).catch(e => log.error('notifications', 'notif refresh schedule error:', e));
+     }
+-  }, [front, refreshMins, appSettings.notificationsEnabled, persistent]);
++  }, [loaded, front, refreshMins, appSettings.notificationsEnabled, persistent, resting, restSignature]);
+ };
+diff --git a/src/hooks/useNoteboardNotifications.ts b/src/hooks/useNoteboardNotifications.ts
+index a60cd5c..aa04c1b 100644
+--- a/src/hooks/useNoteboardNotifications.ts
++++ b/src/hooks/useNoteboardNotifications.ts
+@@ -38,8 +38,9 @@ export const useNoteboardNotifications = (front: FrontState | null, members: Mem
+           }
+         }
+         if (entries.length > 0) {
+-          await showNoteboardNotification(entries);
+-          await store.set(KEYS.lastNoteboardSeen, {...lastSeen, ...notified});
++          if (await showNoteboardNotification(entries)) {
++            await store.set(KEYS.lastNoteboardSeen, {...lastSeen, ...notified});
++          }
+         }
+       } catch (e) { log.error('notifications', 'noteboard unread check error:', e); }
+     })();
+diff --git a/src/i18n/en.json b/src/i18n/en.json
+index 48e2024..d0d63c5 100644
+--- a/src/i18n/en.json
++++ b/src/i18n/en.json
+@@ -675,6 +675,7 @@
+     "archive": "Archive",
+     "credits": "Credits",
+     "creditIos": "Plural Star iOS Port",
++    "creditCoDeveloper": "Co-developer",
+     "supportPS": "Support PS",
+     "discord": "Discord",
+     "joinDiscord": "Join Discord",
+@@ -803,6 +804,11 @@
+     "fileAccessDesc": "Allow importing and exporting files. On by default.",
+     "palette": "Theme Palette",
+     "paletteDesc": "Choose a built-in theme or create your own.",
++    "backgroundImage": "Background Image",
++    "backgroundImageDesc": "Use a photo behind your screens, tinted by your palette's background colour. Changes apply immediately.",
++    "chooseBackgroundImage": "Choose Image",
++    "changeBackgroundImage": "Change Image",
++    "backgroundImageFailed": "Could not update the background image. Please try again.",
+     "newPalette": "New Palette",
+     "paletteName": "Palette name…",
+     "palBg": "Background",
+@@ -889,6 +895,13 @@
+     "everyNHours_other": "Every {{count}} hours",
+     "everyNHours_one": "Every hour",
+     "everyNMinutes": "Every {{count}} min",
++    "restMode": "Rest mode",
++    "restModeDesc": "Pause notifications every day between these times, using your device's local time. Reminders during rest hours are skipped.",
++    "restStart": "Pause at (24-hour HH:MM)",
++    "restEnd": "Resume at (24-hour HH:MM)",
++    "restInvalid": "Enter two different times in 24-hour HH:MM format, such as 22:00 and 08:00.",
++    "restAndroidLimit": "On Android 7, persistent front notifications stay off while Rest mode is enabled.",
++    "restIOSLimit": "On iOS, remote friend notifications and Live Activities stay off while Rest mode is enabled. Local reminders follow your schedule.",
+     "refreshTitle": "Notification Refresh",
+     "refreshDesc": "Re-posts the persistent notification on a schedule so it stays near the top of your shade, and comes back if Android clears it.",
+     "refreshAuto": "Auto (30 min)",
+@@ -1532,6 +1545,15 @@
+     "levelN": "Energy level {{n}}",
+     "outOfTen": "{{n}}/10"
+   },
++  "profilePalette": {
++    "title": "Profile Palette",
++    "hint": "Choose a saved palette or customize its colors for this profile window. Friends you share this profile with will see the same palette.",
++    "custom": "Custom Palette",
++    "appTheme": "Use App Theme",
++    "colorBackground": "Color Background",
++    "preview": "Palette Preview",
++    "previewText": "This palette applies only to this profile."
++  },
+   "systemProfile": {
+     "read": "Read",
+     "unnamed": "Unnamed System",
+diff --git a/src/import/restore.ts b/src/import/restore.ts
+index bb3cd7b..e498fd8 100644
+--- a/src/import/restore.ts
++++ b/src/import/restore.ts
+@@ -114,7 +114,8 @@ const restoreSharedPayload = async (data: Partial<ExportPayload>, ctx: RestoreCt
+     const currentSettings: Partial<AppSettings> = await store.get<AppSettings>(KEYS.settings) || {};
+     let newSettings: Partial<AppSettings> = {...currentSettings};
+     if (restoreSel.settings && data.settings) {
+-      newSettings = {...data.settings};
++      // Background files stay on this device and are not restored from backups.
++      newSettings = {...data.settings, backgroundImage: currentSettings.backgroundImage};
+       if (!restoreSel.moods) newSettings.customMoods = currentSettings.customMoods || [];
+     }
+     if (restoreSel.moods) newSettings.customMoods = data.customMoods || data.settings?.customMoods || [];
+diff --git a/src/modals/MemberModal.tsx b/src/modals/MemberModal.tsx
+index 4b4fb8a..de2e73c 100644
+--- a/src/modals/MemberModal.tsx
++++ b/src/modals/MemberModal.tsx
+@@ -1,3 +1,4 @@
++import {useModPreferences} from '../mods/modPreferences';
+ import React, {useState, useEffect, useRef} from 'react';
+ import {View, TouchableOpacity, ScrollView, Image, Alert, Keyboard} from 'react-native';
+ import {Text} from '../components/AppText';
+@@ -5,10 +6,11 @@ import {useTranslation} from 'react-i18next';
+ import {pickAndSaveImage} from '../utils/imagePicker';
+ import {ImageCropHost} from '../components/ImageCropModal';
+ import {Sheet} from '../components/Sheet';
++import {ProfilePalettePicker} from '../components/ProfilePalettePicker';
+ import {ColorCarousel} from '../components/ColorCarousel';
+ import {ColorPickerModal} from '../components/ColorPickerModal';
+ import {ProxyText} from '../components/ProxyText';
+-import {fontScale, ensureReadable, initialOn, inkOn, profileTheme} from '../theme';
++import {fontScale, ensureReadable, initialOn, inkOn, profileWindowTheme, normalizeProfilePalette, sameProfilePalette} from '../theme';
+ import {ThemeProvider, useTheme} from '../themeContext';
+ import type {MirrorMember} from '../network/types';
+ import {logError} from '../utils/log';
+@@ -65,8 +67,9 @@ export const MemberModal = ({visible, member, members, groups, settings, onSave,
+   useEffect(() => { setBannerBroken(false); }, [f.banner]);
+   const [showPicker, setShowPicker] = useState(false);
+ 
+-  const bgOn = readOnly && !!f.profileBg && isValidHex(f.color);
+-  const T = React.useMemo(() => (bgOn ? profileTheme(baseT, f.color) : baseT), [bgOn, baseT, f.color]);
++  const {profilePalettes} = useModPreferences();
++  const bgOn = readOnly && ((profilePalettes && !!normalizeProfilePalette(f.profilePalette)) || (!!f.profileBg && isValidHex(f.color)));
++  const T = React.useMemo(() => readOnly ? profileWindowTheme(baseT, profilePalettes ? f.profilePalette : undefined, f.profileBg ? f.color : undefined) : baseT, [readOnly, baseT, profilePalettes, f.profilePalette, f.profileBg, f.color]);
+   const mc = bgOn ? T.text : ensureReadable(f.color || T.accent, T.card, 3);
+   const edge = bgOn ? T.border : `${f.color}40`;
+ 
+@@ -91,9 +94,11 @@ export const MemberModal = ({visible, member, members, groups, settings, onSave,
+       if (cur.id !== member.id) return cur;
+       const had = cur.customFields || [];
+       const next = member.customFields || [];
+-      const same = cur.banner === member.banner && cur.avatar === member.avatar && had.length === next.length
++      const same = cur.banner === member.banner && cur.avatar === member.avatar
++        && cur.color === member.color && cur.profileBg === member.profileBg
++        && sameProfilePalette(cur.profilePalette, member.profilePalette) && had.length === next.length
+         && had.every((c, i) => c.fieldId === next[i].fieldId && c.value === next[i].value);
+-      return same ? cur : {...cur, banner: member.banner, avatar: member.avatar, customFields: member.customFields};
++      return same ? cur : {...cur, banner: member.banner, avatar: member.avatar, color: member.color, profileBg: member.profileBg, profilePalette: normalizeProfilePalette(member.profilePalette), customFields: member.customFields};
+     });
+   }, [visible, lockRead, member]);
+   const draftId = isNew ? 'new' : (member?.id || f.id);
+@@ -371,7 +376,7 @@ export const MemberModal = ({visible, member, members, groups, settings, onSave,
+                 style={{width: 30, height: 30, borderRadius: 15, backgroundColor: 'transparent', borderWidth: 2, borderColor: f.avatarTransparent ? '#fff' : T.border, alignItems: 'center', justifyContent: 'center'}}>
+                 <Text style={{fontSize: 15, color: f.avatarTransparent ? '#fff' : T.dim}} allowFontScaling={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">⊘</Text>
+               </TouchableOpacity>
+-              <TouchableOpacity onPress={() => set('profileBg', !f.profileBg)} activeOpacity={0.8}
++              <TouchableOpacity onPress={() => { if (profilePalettes) set('profilePalette', undefined); set('profileBg', !f.profileBg); }} activeOpacity={0.8}
+                 accessibilityRole="switch" accessibilityState={{checked: !!f.profileBg}} accessibilityLabel={t('modal.palBg')}
+                 hitSlop={{top: 8, bottom: 8, left: 8, right: 8}}
+                 style={{width: 30, height: 30, borderRadius: 15, backgroundColor: f.profileBg && isValidHex(f.color) ? f.color : T.surface, borderWidth: 2, borderColor: f.profileBg ? '#fff' : T.border, alignItems: 'center', justifyContent: 'center'}}>
+@@ -389,6 +394,9 @@ export const MemberModal = ({visible, member, members, groups, settings, onSave,
+               onClose={() => setShowPicker(false)} />
+           </View>
+ 
++          {profilePalettes && <ProfilePalettePicker T={T} value={f.profilePalette} legacyBackground={!!f.profileBg}
++            onChange={profilePalette => { set('profilePalette', profilePalette); set('profileBg', false); }} />}
++
+           {groups.length > 0 && (
+             <GroupTreePicker groups={groups} selectedIds={f.groupIds || []} onToggle={togGroup} open={groupOpen} setOpen={setGroupOpen} />
+           )}
+diff --git a/src/modals/SystemModal.tsx b/src/modals/SystemModal.tsx
+index 0e975f0..ba22054 100644
+--- a/src/modals/SystemModal.tsx
++++ b/src/modals/SystemModal.tsx
+@@ -11,6 +11,7 @@ import {SUPPORTED_LANGUAGES} from '../i18n/i18n';
+ import type {SupportedLanguage} from '../i18n/i18n';
+ import {Btn, Field, PasswordSection, SectionHead, ToggleRow, sectionLabel} from '../components/controls';
+ import {ChipListEditor, Dropdown} from './system/SettingsControls';
++import {BackgroundSection} from './system/BackgroundSection';
+ import {PaletteSection} from './system/PaletteSection';
+ import {DevSettings} from '../components/DevSettings';
+ import {reportSaveError} from '../utils/saveError';
+@@ -71,7 +72,8 @@ const draftFrom = (system: SystemInfo, settings: AppSettings): SettingsDraft =>
+ const FRONT_CHECK_HOURS = [0, 1, 2, 3, 4, 6, 8, 12] as const;
+ const REFRESH_MINUTES = [0, 15, 30, 60, 240, 480, 720, 1440] as const;
+ 
+-export const SystemModal = ({visible, system, settings, palettes, activePaletteId, onSave, onSaveSettings, onSavePalettes, onSelectPalette, onOpenProfile, onClose}: {
++export const SystemModal = ({visible, system, settings, palettes, activePaletteId, onSave, onSaveSettings, onSavePalettes, onSelectPalette, onChangeBackground, onOpenProfile, onClose}: {
++  onChangeBackground: (uri?: string) => Promise<void>;
+   visible: boolean; system: SystemInfo; settings: AppSettings; palettes: CustomPalette[]; activePaletteId: string;
+   onSave: (s: SystemInfo) => Promise<void>; onSaveSettings: (s: AppSettings) => Promise<void>; onSavePalettes: (p: CustomPalette[]) => Promise<void>; onSelectPalette: (id: string) => Promise<void>; onOpenProfile: () => void; onClose: () => void;
+ }) => {
+@@ -117,6 +119,8 @@ export const SystemModal = ({visible, system, settings, palettes, activePaletteI
+       <PaletteSection palettes={palettes} activePaletteId={activePaletteId} onSavePalettes={onSavePalettes} onSelectPalette={onSelectPalette}
+         style={{borderTopWidth: 1, borderTopColor: T.border, paddingTop: 14, marginTop: 4}} />
+ 
++      <BackgroundSection filename={settings.backgroundImage} onChange={onChangeBackground} />
++
+       <PasswordSection label={t('modal.globalJournalPassword')} on={d.showJournalPw} setOn={on => setD(x => ({...x, showJournalPw: on, journalPw: on ? x.journalPw : ''}))}
+         value={d.journalPw} onChange={v => put('journalPw', v)} placeholder={t('modal.lockJournal')}
+         addLabel={t('modal.addJournalPassword')} removeLabel={t('modal.removeJournalPassword')} style={sectionBox}
+diff --git a/src/modals/SystemProfileModal.tsx b/src/modals/SystemProfileModal.tsx
+index d955297..aabc19c 100644
+--- a/src/modals/SystemProfileModal.tsx
++++ b/src/modals/SystemProfileModal.tsx
+@@ -1,16 +1,18 @@
++import {useModPreferences} from '../mods/modPreferences';
+ import React, {useEffect, useRef, useState} from 'react';
+ import {View, TouchableOpacity, Image, Alert} from 'react-native';
+ import {Text} from '../components/AppText';
+ import {useTranslation} from 'react-i18next';
+ import {Sheet} from '../components/Sheet';
++import {ProfilePalettePicker} from '../components/ProfilePalettePicker';
+ import {SystemProfileCard} from '../components/SystemProfileCard';
+ import {pickAndSaveImage} from '../utils/imagePicker';
+ import {reportSaveError} from '../utils/saveError';
+ import {ImageCropHost} from '../components/ImageCropModal';
+ import {saveBioImageFromUri, saveAvatarFromUri} from '../utils/mediaUtils';
+ import {SystemInfo} from '../utils';
+-import {fontScale} from '../theme';
+-import {useTheme} from '../themeContext';
++import {fontScale, profileWindowTheme, normalizeProfilePalette, sameProfilePalette} from '../theme';
++import {ThemeProvider, useTheme} from '../themeContext';
+ import {AvatarLink, Btn, Field, confirmRemoveImage} from '../components/controls';
+ import {useDraft, clearDraft} from '../hooks/useDraft';
+ 
+@@ -24,10 +26,12 @@ interface Props {
+ }
+ 
+ export const SystemProfileModal = ({visible, system, onSave, onClose}: Props) => {
+-  const T = useTheme();
++  const {profilePalettes} = useModPreferences();
++  const baseT = useTheme();
+   const {t} = useTranslation();
+-  const fs = fontScale(T);
++  const fs = fontScale(baseT);
+   const [mode, setMode] = useState<Mode>('read');
++  const T = mode === 'read' ? profileWindowTheme(baseT, profilePalettes ? system.profilePalette : undefined) : baseT;
+   const [f, setF] = useState<SystemInfo>({...system});
+ 
+   const systemRef = useRef(system);
+@@ -42,7 +46,8 @@ export const SystemProfileModal = ({visible, system, onSave, onClose}: Props) =>
+     (f.name || '') !== (system.name || '') ||
+     (f.description || '') !== (system.description || '') ||
+     (f.avatar || '') !== (system.avatar || '') ||
+-    (f.banner || '') !== (system.banner || '');
++    (f.banner || '') !== (system.banner || '') ||
++    !sameProfilePalette(f.profilePalette, system.profilePalette);
+ 
+   useDraft<SystemInfo>('systemProfile', 'systemProfile', visible, f, d => {
+     setF(cur => ({...d, avatar: cur.avatar || d.avatar, banner: cur.banner || d.banner}));
+@@ -51,7 +56,7 @@ export const SystemProfileModal = ({visible, system, onSave, onClose}: Props) =>
+ 
+   const commit = async () => {
+     try {
+-      await onSave({...system, name: f.name, description: f.description, avatar: f.avatar, banner: f.banner});
++      await onSave({...system, name: f.name, description: f.description, avatar: f.avatar, banner: f.banner, profilePalette: normalizeProfilePalette(f.profilePalette)});
+       clearDraft('systemProfile', 'systemProfile');
+       setMode('read');
+     } catch (e) {
+@@ -84,6 +89,7 @@ export const SystemProfileModal = ({visible, system, onSave, onClose}: Props) =>
+   };
+ 
+   return (
++    <ThemeProvider value={T}>
+     <Sheet
+       visible={visible}
+       title={t('systemProfile.title')}
+@@ -102,6 +108,7 @@ export const SystemProfileModal = ({visible, system, onSave, onClose}: Props) =>
+           description={system.description}
+           avatar={system.avatar}
+           banner={system.banner}
++          palette={system.profilePalette}
+         />
+       ) : (
+         <>
+@@ -147,10 +154,13 @@ export const SystemProfileModal = ({visible, system, onSave, onClose}: Props) =>
+ 
+           <AvatarLink ownerId="system-avatar" onLinked={uri => setF(x => ({...x, avatar: uri}))} toggleStyle={{marginBottom: 8}} rowStyle={{marginBottom: 10}} />
+ 
++          {profilePalettes && <ProfilePalettePicker T={T} value={f.profilePalette} onChange={profilePalette => setF(x => ({...x, profilePalette}))} />}
++
+           <Text style={{fontSize: fs(11), color: T.muted, lineHeight: fs(16), marginTop: 4}}>{t('systemProfile.shareHint')}</Text>
+         </>
+       )}
+       {visible && <ImageCropHost />}
+     </Sheet>
++    </ThemeProvider>
+   );
+ };
+diff --git a/src/modals/system/BackgroundSection.tsx b/src/modals/system/BackgroundSection.tsx
+new file mode 100644
+index 0000000..6ac6527
+--- /dev/null
++++ b/src/modals/system/BackgroundSection.tsx
+@@ -0,0 +1,56 @@
++import React, {useRef, useState} from 'react';
++import {Alert, View} from 'react-native';
++import {useTranslation} from 'react-i18next';
++import {Text} from '../../components/AppText';
++import {BackgroundImage} from '../../components/BackgroundImage';
++import {useTheme} from '../../themeContext';
++import {fontScale} from '../../theme';
++import {launchImageLibrary} from 'react-native-image-picker';
++import {logError} from '../../utils/log';
++import {Btn} from '../../components/controls';
++
++export const BackgroundSection = ({filename, onChange}: {filename?: string; onChange: (uri?: string) => Promise<void>}) => {
++  const T = useTheme();
++  const {t} = useTranslation();
++  const fs = fontScale(T);
++  const [busy, setBusy] = useState(false);
++  const busyRef = useRef(false);
++
++  const change = async (remove = false) => {
++    if (busyRef.current) return;
++    busyRef.current = true;
++    setBusy(true);
++    let uri: string | undefined;
++    try {
++      if (!remove) {
++        const result = await launchImageLibrary({mediaType: 'photo', selectionLimit: 1, includeBase64: false, assetRepresentationMode: 'current'});
++        if (result.didCancel) return;
++        if (result.errorCode) throw new Error(result.errorMessage || result.errorCode);
++        const image = result.assets?.[0];
++        if (!image?.uri) return;
++        uri = /^(file|content):\/\//.test(image.uri) ? image.uri : `file://${image.uri}`;
++      }
++      await onChange(uri);
++    } catch (e) {
++      logError('background', e);
++      Alert.alert(t('modal.saveFailed'), t('modal.backgroundImageFailed'));
++    } finally {
++      busyRef.current = false;
++      setBusy(false);
++    }
++  };
++
++  return (
++    <View style={{borderTopWidth: 1, borderTopColor: T.border, paddingTop: 14, marginTop: 14}}>
++      <Text accessibilityRole="header" style={{fontSize: fs(10), letterSpacing: 1, textTransform: 'uppercase', color: T.dim, marginBottom: 8, fontWeight: '600'}}>{t('modal.backgroundImage')}</Text>
++      <Text style={{fontSize: fs(11), color: T.muted, lineHeight: fs(15), marginBottom: 10}}>{t('modal.backgroundImageDesc')}</Text>
++      {filename && <View style={{height: 140, borderRadius: 10, overflow: 'hidden', marginBottom: 10}}>
++        <BackgroundImage filename={filename} theme={T} />
++      </View>}
++      <View style={{flexDirection: 'row', gap: 8}}>
++        <Btn disabled={busy} onPress={() => change()} style={{flex: 1}}>{t(filename ? 'modal.changeBackgroundImage' : 'modal.chooseBackgroundImage')}</Btn>
++        {filename && <Btn variant="ghost" disabled={busy} onPress={() => change(true)}>{t('common.remove')}</Btn>}
++      </View>
++    </View>
++  );
++};
+diff --git a/src/modals/system/PaletteSection.tsx b/src/modals/system/PaletteSection.tsx
+index e86ffea..6e45ad3 100644
+--- a/src/modals/system/PaletteSection.tsx
++++ b/src/modals/system/PaletteSection.tsx
+@@ -7,33 +7,10 @@ import {BUILTIN_PALETTES, DARK_PALETTE, LIGHT_PALETTE, MAX_CUSTOM_PALETTES, font
+ import type {CustomPalette} from '../../theme';
+ import {useTheme} from '../../themeContext';
+ import {uid, upsertById, hexOr, isValidHex, normalizeHex} from '../../utils';
+-import {ColorPickerModal} from '../../components/ColorPickerModal';
++import {PaletteColorField as HexField} from '../../components/PaletteColorField';
+ import {reportSaveError} from '../../utils/saveError';
+ import {sectionLabel} from '../../components/controls';
+ 
+-const HexField = ({label, value, onChange}: {label: string; value: string; onChange: (v: string) => void}) => {
+-  const T = useTheme();
+-  const fs = fontScale(T);
+-  const [open, setOpen] = useState(false);
+-  const valid = isValidHex(normalizeHex(value));
+-  return (
+-    <View style={{flex: 1}}>
+-      <Text style={sectionLabel(T, {fontSize: fs(9), marginBottom: 4})}>{label}</Text>
+-      <TouchableOpacity onPress={() => setOpen(true)} activeOpacity={0.7}
+-        accessibilityRole="button" accessibilityLabel={label} accessibilityValue={{text: value}}
+-        hitSlop={{top: 15, bottom: 15}} style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+-        <View style={{width: 20, height: 20, borderRadius: 4, backgroundColor: valid ? normalizeHex(value) : '#333', borderWidth: 1, borderColor: T.border}} />
+-        <View style={{flex: 1, backgroundColor: T.surface, borderWidth: 1, borderColor: T.border, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5}}>
+-          <Text style={{fontSize: fs(12), fontFamily: 'monospace', color: T.text}} numberOfLines={1}>{value}</Text>
+-        </View>
+-      </TouchableOpacity>
+-      <ColorPickerModal visible={open} title={label} value={value}
+-        onSave={hex => { onChange(hex); setOpen(false); }}
+-        onClose={() => setOpen(false)} />
+-    </View>
+-  );
+-};
+-
+ const Swatches = ({colors, size}: {colors: string[]; size: number}) => (
+   <View style={{flexDirection: 'row', gap: 3}} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+     {colors.map((c, i) => (<View key={i} style={{width: size, height: size, borderRadius: 4, backgroundColor: c, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)'}} />))}
+@@ -131,12 +108,12 @@ export const PaletteSection = ({palettes, activePaletteId, onSavePalettes, onSel
+             <TextInput value={paletteName} onChangeText={setPaletteName} accessibilityLabel={t('modal.paletteName')} placeholder={t('modal.paletteName')} placeholderTextColor={T.muted}
+               style={{backgroundColor: T.surface, color: T.text, borderWidth: 1, borderColor: T.border, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8, fontSize: fs(13), marginBottom: 10}} />
+             <View style={{flexDirection: 'row', gap: 8, marginBottom: 10}}>
+-              <HexField label={t('modal.palBg')} value={palBg} onChange={setPalBg} />
+-              <HexField label={t('modal.palAccent')} value={palAccent} onChange={setPalAccent} />
++              <HexField T={T} label={t('modal.palBg')} value={palBg} onChange={setPalBg} />
++              <HexField T={T} label={t('modal.palAccent')} value={palAccent} onChange={setPalAccent} />
+             </View>
+             <View style={{flexDirection: 'row', gap: 8, marginBottom: 10}}>
+-              <HexField label={t('modal.palText')} value={palText} onChange={setPalText} />
+-              <HexField label={t('modal.palMid')} value={palMid} onChange={setPalMid} />
++              <HexField T={T} label={t('modal.palText')} value={palText} onChange={setPalText} />
++              <HexField T={T} label={t('modal.palMid')} value={palMid} onChange={setPalMid} />
+             </View>
+             {preview.every(isValidHex) && (
+               <View style={{flexDirection: 'row', gap: 3, marginBottom: 10, padding: 8, borderRadius: 8, backgroundColor: pBg}}>
+diff --git a/src/model/restMode.ts b/src/model/restMode.ts
+new file mode 100644
+index 0000000..614e43d
+--- /dev/null
++++ b/src/model/restMode.ts
+@@ -0,0 +1,80 @@
++export interface RestMode {
++  enabled: boolean;
++  start: string;
++  end: string;
++}
++
++export const clockMinutes = (clock: unknown): number | null => {
++  if (typeof clock !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(clock)) return null;
++  return Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3));
++};
++
++export const validRestMode = (mode?: RestMode): boolean => {
++  if (!mode?.enabled) return true;
++  const start = clockMinutes(mode.start);
++  const end = clockMinutes(mode.end);
++  return start !== null && end !== null && start !== end;
++};
++
++export const isResting = (mode?: RestMode, timestamp = Date.now()): boolean => {
++  if (!mode?.enabled) return false;
++  // Invalid imported schedules fail closed until corrected in settings.
++  if (!validRestMode(mode) || !Number.isFinite(timestamp)) return true;
++  const start = clockMinutes(mode.start)!;
++  const end = clockMinutes(mode.end)!;
++  const date = new Date(timestamp);
++  if (!Number.isFinite(date.getTime())) return true;
++  const minute = date.getHours() * 60 + date.getMinutes();
++  return start < end ? minute >= start && minute < end : minute >= start || minute < end;
++};
++
++const nextClock = (clock: string, timestamp: number): number => {
++  const minute = clockMinutes(clock)!;
++  const date = new Date(timestamp);
++  date.setHours(Math.floor(minute / 60), minute % 60, 0, 0);
++  if (date.getTime() <= timestamp) {
++    // setHours chooses the first occurrence when the local clock repeats.
++    const tomorrow = new Date(date);
++    tomorrow.setDate(tomorrow.getDate() + 1);
++    const repeated = new Date(date.getTime() + (tomorrow.getTimezoneOffset() - date.getTimezoneOffset()) * 60000);
++    if (repeated.getTime() > timestamp && repeated.toDateString() === date.toDateString()
++      && repeated.getHours() === date.getHours() && repeated.getMinutes() === date.getMinutes()) {
++      return repeated.getTime();
++    }
++    date.setDate(date.getDate() + 1);
++    date.setHours(Math.floor(minute / 60), minute % 60, 0, 0);
++  }
++  return date.getTime();
++};
++
++export const nextRestBoundary = (mode?: RestMode, timestamp = Date.now()): number | null => {
++  if (!mode?.enabled || !validRestMode(mode) || !Number.isFinite(timestamp)) return null;
++  const resting = isResting(mode, timestamp);
++  let cursor = timestamp;
++  // A daily window can disappear on a clock-jump day; also examine the following dates.
++  const limit = timestamp + 3 * 86400000;
++  while (cursor < limit) {
++    let boundary = nextClock(resting ? mode.end : mode.start, cursor);
++    if (!Number.isFinite(boundary) || boundary <= cursor) return null;
++    const offset = new Date(cursor).getTimezoneOffset();
++    if (new Date(boundary).getTimezoneOffset() !== offset) {
++      let before = cursor;
++      let after = boundary;
++      while (after - before > 1) {
++        const middle = before + Math.floor((after - before) / 2);
++        if (new Date(middle).getTimezoneOffset() === offset) before = middle;
++        else after = middle;
++      }
++      // A skipped or repeated hour can change rest state before the clock boundary.
++      if (isResting(mode, after) !== resting) boundary = after;
++    }
++    if (isResting(mode, boundary) !== resting) return boundary;
++    cursor = boundary;
++  }
++  return null;
++};
++
++export const nextAllowedNotification = (mode: RestMode | undefined, timestamp: number): number | null => {
++  if (!Number.isFinite(new Date(timestamp).getTime()) || (mode?.enabled && !validRestMode(mode))) return null;
++  return isResting(mode, timestamp) ? nextRestBoundary(mode, timestamp) : timestamp;
++};
+diff --git a/src/model/types.ts b/src/model/types.ts
+index f6982ca..d2459eb 100644
+--- a/src/model/types.ts
++++ b/src/model/types.ts
+@@ -1,8 +1,9 @@
+ import type {SupportedLanguage} from '../i18n/i18n';
+-import type {CustomPalette} from '../themeColors';
++import type {CustomPalette, ProfilePalette} from '../themeColors';
+ import type {FontChoice} from '../theme';
+ 
+ export interface SystemInfo {
++  profilePalette?: ProfilePalette;
+   name: string;
+   description: string;
+   journalPassword?: string;
+@@ -93,6 +94,7 @@ export interface Member {
+   avatar?: string;
+   avatarTransparent?: boolean;
+   profileBg?: boolean;
++  profilePalette?: ProfilePalette;
+   private?: boolean;
+   banner?: string;
+   customFields?: CustomFieldValue[];
+@@ -292,6 +294,8 @@ export interface AppSettings {
+   customMoods: string[];
+   lightMode: boolean;
+   gpsEnabled: boolean;
++  pkFrontSyncEnabled?: boolean;
++  pkToken?: string;
+   filesEnabled: boolean;
+   language: SupportedLanguage;
+   dateOrder?: DateOrderSetting;
+@@ -301,6 +305,7 @@ export interface AppSettings {
+   tierNames?: Record<string, string>;
+   persistentFrontNotif?: boolean;
+   activePaletteId: string;
++  backgroundImage?: string;
+   textScale: TextScale;
+   memberSortMode?: MemberSortMode;
+   groupSortMode?: MemberSortMode;
+diff --git a/src/network/gateway.ts b/src/network/gateway.ts
+index e358799..f18e854 100644
+--- a/src/network/gateway.ts
++++ b/src/network/gateway.ts
+@@ -1,4 +1,5 @@
+ import nacl from 'tweetnacl';
++import type {AppSettings} from '../model/types';
+ import { config } from '../config';
+ import { KEYS } from '../storage';
+ import { log } from '../utils/log';
+@@ -214,13 +215,15 @@ export class Gateway {
+     const accepted = this.deps.friends.all().filter(
+       f => isAcceptedFriend(f) && f.peerId !== self.peerId,
+     );
+-    const watch = accepted.filter(f => friendNotifyLevel(f) !== 'off').map(f => f.peerId).sort();
+-    const appSettings = await storage.get<{notificationsEnabled?: boolean; persistentFrontNotif?: boolean}>(KEYS.settings, null);
+-    const liveActivityOk = !appSettings || (appSettings.notificationsEnabled !== false && appSettings.persistentFrontNotif !== false);
++    const appSettings = await storage.get<AppSettings>(KEYS.settings, null);
++    // The remote gateway cannot enforce quiet hours while iOS is suspended.
++    const remoteAllowed = appSettings?.notificationsEnabled !== false && !appSettings?.restMode?.enabled;
++    const watch = remoteAllowed ? accepted.filter(f => friendNotifyLevel(f) !== 'off').map(f => f.peerId).sort() : [];
++    const liveActivityOk = remoteAllowed && appSettings?.persistentFrontNotif !== false;
+     const pinned = liveActivityOk
+       ? accepted.filter(f => friendNotifyLevel(f) === 'full').map(f => f.peerId).sort()
+       : [];
+-    if (pinned.length === 0 && this.friendsActivityLive) {
++    if (pinned.length === 0 && (this.friendsActivityLive || !remoteAllowed)) {
+       push.endFriendsActivity().catch(e => log.debug('network', e));
+       this.friendsActivityLive = false;
+     }
+diff --git a/src/network/mirror/build.ts b/src/network/mirror/build.ts
+index dac2e7e..a2b1d33 100644
+--- a/src/network/mirror/build.ts
++++ b/src/network/mirror/build.ts
+@@ -1,3 +1,4 @@
++import {normalizeProfilePalette} from '../../themeColors';
+ import { KEYS } from '../../storage';
+ import { allRelationshipTypes, isRosterMember, nameCompare, pushTo } from '../../utils';
+ import type {
+@@ -127,6 +128,7 @@ const buildSystemProfile = async (src: MirrorSource): Promise<MirrorPart<MirrorS
+   return {
+     payload: {
+       name: String(sys.name || ''),
++      profilePalette: normalizeProfilePalette(sys.profilePalette),
+       description: sys.description ? String(sys.description) : undefined,
+       hasAvatar: !!avatar || undefined,
+       hasBanner: !!banner || undefined,
+@@ -236,6 +238,8 @@ const buildMembers = async (src: MirrorSource, buckets: PrivacyBucket[], peerId:
+       pronouns: m.pronouns || undefined,
+       role: m.role || undefined,
+       color: m.color || undefined,
++      profileBg: m.profileBg === true || undefined,
++      profilePalette: normalizeProfilePalette(m.profilePalette),
+       description: m.description || undefined,
+       archived: m.archived || undefined,
+       hasAvatar: src.isSource(m.avatar) ? true : undefined,
+diff --git a/src/network/mirror/view.ts b/src/network/mirror/view.ts
+index 34a90dd..0b7d18b 100644
+--- a/src/network/mirror/view.ts
++++ b/src/network/mirror/view.ts
+@@ -1,3 +1,4 @@
++import {normalizeProfilePalette} from '../../themeColors';
+ import { CustomFieldDef, JournalEntry, Member, MemberGroup, asCustomFieldType, pushTo } from '../../utils';
+ import { MirrorAppointment, MirrorGroup, MirrorGroupsPayload, MirrorMember, MirrorPayload } from '../types';
+ import { mirrorGroupsOf } from './payload';
+@@ -10,6 +11,8 @@ export const mirrorToMember = (mm: MirrorMember, media: ReadonlyMap<string, stri
+   pronouns: mm.pronouns || '',
+   role: mm.role || '',
+   color: mm.color || '',
++  profileBg: mm.profileBg === true,
++  profilePalette: normalizeProfilePalette(mm.profilePalette),
+   description: mm.description || '',
+   archived: mm.archived,
+   avatar: media.get(mm.id),
+diff --git a/src/network/types.ts b/src/network/types.ts
+index bf75c54..10dd781 100644
+--- a/src/network/types.ts
++++ b/src/network/types.ts
+@@ -1,3 +1,4 @@
++import type {ProfilePalette} from '../themeColors';
+ import type { HistoryEntry, JournalEntry, WhiteboardStroke } from '../utils';
+ import { CLOUD_LINK_KEY } from '../cloud/cloudTypes';
+ 
+@@ -146,6 +147,8 @@ export interface MirrorGifAsk {
+ }
+ 
+ export interface MirrorMember {
++  profilePalette?: ProfilePalette;
++  profileBg?: boolean;
+   id: string;
+   name: string;
+   pronouns?: string;
+@@ -161,6 +164,7 @@ export interface MirrorMember {
+ }
+ 
+ export interface MirrorSystemProfile {
++  profilePalette?: ProfilePalette;
+   name: string;
+   description?: string;
+   hasAvatar?: boolean;
+diff --git a/src/screens/ChatScreen.tsx b/src/screens/ChatScreen.tsx
+index 0c99699..2c87500 100644
+--- a/src/screens/ChatScreen.tsx
++++ b/src/screens/ChatScreen.tsx
+@@ -1,4 +1,6 @@
+-import React, {useState, useRef, useCallback, useMemo} from 'react';
++import {NO_SPEAKER_ID, withNoSpeaker} from '../mods/noSpeakerCore';
++import {useNoSpeaker} from '../mods/useNoSpeaker';
++import React, {useState, useEffect, useRef, useCallback, useMemo} from 'react';
+ import {View, TouchableOpacity, Alert, FlatList, Platform, Dimensions} from 'react-native';
+ import {Text, TextInput} from '../components/AppText';
+ import {Avatar} from '../components/Avatar';
+@@ -36,6 +38,7 @@ interface Props {
+ 
+ export const ChatScreen = ({onMentionPress}: Props) => {
+   const T = useTheme();
++  const noSpeaker = useNoSpeaker();
+   const members = useAppStore(s => s.members);
+   const channels = useAppStore(s => s.chatChannels);
+   const front = useAppStore(s => s.front);
+@@ -57,7 +60,12 @@ export const ChatScreen = ({onMentionPress}: Props) => {
+   const {messages, messagesRef, saveMessages, clearMessages} = useChannelMessages(activeChannelId);
+   const [input, setInput] = useState('');
+   const [activeMemberId, setActiveMemberId] = useState<string | null>(members.find(m => !m.archived && !m.deleted && !m.isCustomFront)?.id || null);
+-  const speakerPools = useMemo(() => memberFacetPools(members, t), [members, t]);
++  useEffect(() => {
++    if (!noSpeaker.enabled && activeMemberId === NO_SPEAKER_ID) {
++      setActiveMemberId(members.find(m => !m.archived && !m.deleted && !m.isCustomFront)?.id || null);
++    }
++  }, [noSpeaker.enabled, activeMemberId, members]);
++  const speakerPools = useMemo(() => withNoSpeaker(memberFacetPools(members, t), noSpeaker.member, noSpeaker.enabled), [members, t, noSpeaker.member, noSpeaker.enabled]);
+   const speakers = useMemo(() => speakerPools.flatMap(p => p.members), [speakerPools]);
+   const [showMemberPicker, setShowMemberPicker] = useState(false);
+   const recentIds = useRecentChatters(showMemberPicker, channels, activeChannelId, messages, speakers, front);
+@@ -71,7 +79,7 @@ export const ChatScreen = ({onMentionPress}: Props) => {
+   const flatListRef = useRef<FlatList>(null);
+   const isAtBottomRef = useRef(true);
+ 
+-  const memberMap = useMemo(() => new Map(members.map(m => [m.id, m])), [members]);
++  const memberMap = useMemo(() => new Map([...members, noSpeaker.member].map(m => [m.id, m])), [members, noSpeaker.member]);
+   const messageById = useMemo(() => new Map(messages.map(m => [m.id, m])), [messages]);
+   const activeChannel = channels.find(c => c.id === activeChannelId);
+   const activeMember = activeMemberId ? memberMap.get(activeMemberId) : undefined;
+@@ -261,7 +269,7 @@ export const ChatScreen = ({onMentionPress}: Props) => {
+   );
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg, paddingBottom: keyboardLift}}>
++    <View style={{flex: 1, backgroundColor: T.canvas, paddingBottom: keyboardLift}}>
+       <View style={{flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: T.border}}>
+         <TouchableOpacity onPress={() => setShowChannelList(true)} activeOpacity={0.7} accessibilityRole="button" accessibilityLabel={t('chat.channels')} hitSlop={{top: 12, bottom: 12, left: 12, right: 12}} style={{marginRight: 10}}>
+           <Text accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{fontSize: fs(16), color: T.dim}}>☰</Text>
+diff --git a/src/screens/ColorsScreen.tsx b/src/screens/ColorsScreen.tsx
+index f082604..54898c3 100644
+--- a/src/screens/ColorsScreen.tsx
++++ b/src/screens/ColorsScreen.tsx
+@@ -50,7 +50,7 @@ export const ColorsScreen = ({onBack}: Props) => {
+   const editingColor = editSlot === null ? '' : customColors[editSlot];
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <View style={{flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: T.border, gap: 8}}>
+         <TouchableOpacity onPress={onBack} activeOpacity={0.7} accessibilityRole="button" accessibilityLabel={t('common.back')} hitSlop={{top: 8, bottom: 8, left: 8, right: 8}} style={{padding: 6}}>
+           <Text style={{fontSize: fs(16), color: T.dim}} accessibilityElementsHidden importantForAccessibility="no">‹</Text>
+diff --git a/src/screens/FrontScreen.tsx b/src/screens/FrontScreen.tsx
+index 8df4cbe..e9f85bc 100644
+--- a/src/screens/FrontScreen.tsx
++++ b/src/screens/FrontScreen.tsx
+@@ -28,6 +28,7 @@ import {
+   FRONT_TIER_KEYS,
+ } from '../utils';
+ import {TierCard} from './front/TierCard';
++import {useExtraCustomization} from '../mods/extraCustomization';
+ 
+ const FRONT_SORTS: [FrontSortMode, string][] = [
+   ['added', 'frontSort.added'],
+@@ -38,6 +39,7 @@ const FRONT_SORTS: [FrontSortMode, string][] = [
+ 
+ export const FrontScreen = () => {
+   const T = useTheme();
++  const extra = useExtraCustomization();
+   const onSetFront = useUiStore(s => s.openSetFront);
+   const onEditDetails = useUiStore(s => s.openEditFrontDetail);
+   const onOpenMember = useUiStore(s => s.openMemberById);
+@@ -89,7 +91,7 @@ export const FrontScreen = () => {
+   return (
+     <View style={{flex: 1}}>
+       <ScrollView
+-        style={{flex: 1, backgroundColor: T.bg}}
++        style={{flex: 1, backgroundColor: T.canvas}}
+         scrollEnabled={!dragging}
+         contentContainerStyle={{
+           padding: 16,
+@@ -97,13 +99,13 @@ export const FrontScreen = () => {
+         }}>
+ 
+         <View style={{marginBottom: 16}}>
+-          <Text
++          {(!extra.enabled || !extra.hideFrontTitle) && <Text
+             accessibilityRole="header"
+             style={[s.heading, {color: T.text, marginBottom: 10, fontSize: fs(22)}]}
+             numberOfLines={1}
+             maxFontSizeMultiplier={1.2}>
+             {t('front.currentlyFronting')}
+-          </Text>
++          </Text>}
+           <TouchableOpacity
+             onPress={onSetFront}
+             accessibilityRole="button"
+@@ -121,7 +123,7 @@ export const FrontScreen = () => {
+           </TouchableOpacity>
+         </View>
+ 
+-        {!empty && (
++        {!empty && (!extra.enabled || !extra.hideFrontSort) && (
+           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{marginBottom: 14, flexGrow: 0}}>
+             <View style={{flexDirection: 'row', gap: 6, paddingHorizontal: 2}}>
+               {FRONT_SORTS.map(([mode, key]) => {
+diff --git a/src/screens/HistoryScreen.tsx b/src/screens/HistoryScreen.tsx
+index 478e402..4988319 100644
+--- a/src/screens/HistoryScreen.tsx
++++ b/src/screens/HistoryScreen.tsx
+@@ -1,3 +1,4 @@
++import {useExtraCustomization} from '../mods/extraCustomization';
+ import React, {useState, useMemo, useCallback, useDeferredValue} from 'react';
+ import {View, TouchableOpacity, StyleSheet, useWindowDimensions} from 'react-native';
+ import {Text} from '../components/AppText';
+@@ -37,6 +38,7 @@ interface Props {
+ 
+ export const HistoryScreen = ({singlet = false, selfId, readOnly = false, historyOverride, membersOverride, journalOverride}: Props) => {
+   const T = useTheme();
++  const extra = useExtraCustomization();
+   useMinuteTick();
+   const storeHistory = useAppStore(s => s.history);
+   const storeJournal = useAppStore(s => s.journal);
+@@ -147,15 +149,15 @@ export const HistoryScreen = ({singlet = false, selfId, readOnly = false, histor
+     : [pickerPool('members', pickerMembers, t), pickerPool('facets', members.filter(isFacetMember), t), pickerPool('customFronts', pickerCustomFronts, t)];
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <View style={{backgroundColor: T.bg, paddingHorizontal: 16, paddingTop: landscape ? 6 : 16}}>
+-        <Text
++        {(!extra.enabled || !extra.hideHistoryTitle) && <Text
+           accessibilityRole="header"
+           style={[s.heading, {color: T.text, fontSize: fs(22)}, landscape && {fontSize: fs(15)}]}
+           numberOfLines={1}
+           maxFontSizeMultiplier={1.2}>
+           {t('history.title')}
+-        </Text>
++        </Text>}
+         <View style={{flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: T.border, marginTop: 4}}>
+           {SUB_TABS.map(tab => (
+             <TouchableOpacity key={tab} onPress={() => setSubTab(tab)} activeOpacity={0.7}
+diff --git a/src/screens/HubScreen.tsx b/src/screens/HubScreen.tsx
+index 39f08de..0b8735e 100644
+--- a/src/screens/HubScreen.tsx
++++ b/src/screens/HubScreen.tsx
+@@ -1,6 +1,7 @@
+ import React, {useState, useEffect, useRef, useCallback} from 'react';
+ import {View, ScrollView, TouchableOpacity, Linking, BackHandler, Platform, PanResponder, PixelRatio, AccessibilityInfo} from 'react-native';
+ import AsyncStorage from '@react-native-async-storage/async-storage';
++import {useExtraCustomization} from '../mods/extraCustomization';
+ import {ReorderLockButton} from '../components/DragHandle';
+ import {Text} from '../components/AppText';
+ import {useTranslation} from 'react-i18next';
+@@ -69,7 +70,7 @@ const MemoModManagerScreen = React.memo(ModManagerScreen);
+ const TileFrame = ({title, onBack, right, children}: {title: string; onBack: () => void; right?: React.ReactNode; children: React.ReactNode}) => {
+   const T = useTheme();
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <BackHeader title={title} onBack={onBack} right={right} tile />
+       {children}
+     </View>
+@@ -78,6 +79,7 @@ const TileFrame = ({title, onBack, right, children}: {title: string; onBack: ()
+ 
+ export const HubScreen = ({singlet = false, selfId}: Props) => {
+   const T = useTheme();
++  const extra = useExtraCustomization();
+   const openMemberById = useUiStore(s => s.openMemberById);
+   const systemMapRelCount = useUiStore(s => s.systemMapRelCount);
+   const setSystemMapRelCount = useUiStore(s => s.setSystemMapRelCount);
+@@ -103,6 +105,9 @@ export const HubScreen = ({singlet = false, selfId}: Props) => {
+   const [tileReorderOn, setTileReorderOn] = useState(false);
+   const [tileDrag, setTileDrag] = useState<TileDrag | null>(null);
+   const tileDragRef = useRef<TileDrag | null>(null);
++  useEffect(() => {
++    if (extra.enabled && extra.hideHubReorder) { setTileReorderOn(false); setTileDrag(null); tileDragRef.current = null; }
++  }, [extra.enabled, extra.hideHubReorder]);
+   const tileReorderOnRef = useRef(false);
+   tileReorderOnRef.current = tileReorderOn;
+   const tileOrderRef = useRef<HubTile[]>(DEFAULT_TILE_ORDER);
+@@ -201,7 +206,7 @@ export const HubScreen = ({singlet = false, selfId}: Props) => {
+   const framed = activeTile ? framedTile(activeTile) : null;
+   if (framed) return <TileFrame title={framed.title} onBack={closeTile} right={framed.right}>{framed.body}</TileFrame>;
+   const bare = activeTile ? bareTile(activeTile) : null;
+-  if (bare) return <View style={{flex: 1, backgroundColor: T.bg}}>{bare}</View>;
++  if (bare) return <View style={{flex: 1, backgroundColor: T.canvas}}>{bare}</View>;
+ 
+   const setTileDragBoth = (v: TileDrag | null) => {
+     tileDragRef.current = v;
+@@ -281,7 +286,7 @@ export const HubScreen = ({singlet = false, selfId}: Props) => {
+     {id: 'supportPS', icon: '☕', label: t('hub.supportPS')},
+     {id: 'modManager', icon: '💽', label: t('hub.modManager')},
+   ];
+-  const tiles = singlet ? allTiles.filter(tile => !SINGLET_HIDDEN_TILES.has(tile.id)) : allTiles;
++  const tiles = allTiles.filter(tile => (!singlet || !SINGLET_HIDDEN_TILES.has(tile.id)) && (!extra.enabled || !extra.hiddenTiles.includes(tile.id)));
+ 
+   const handleTilePress = (tile: {id: HubTile}) => {
+     const url = EXTERNAL_TILES[tile.id];
+@@ -304,21 +309,21 @@ export const HubScreen = ({singlet = false, selfId}: Props) => {
+   const tileCols = (T.textScale || 1) * osFontCap >= 1.4 ? 2 : 3;
+   tileColsRef.current = tileCols;
+   const tileWidth = tileCols === 2 ? '48%' : '31%';
+-  const labelReserve = Math.round(fs(30) * osFontCap);
++  const labelReserve = extra.enabled && extra.hideTileLabels ? 0 : Math.round(fs(30) * osFontCap);
+   const iconCap = Math.min(PixelRatio.getFontScale() || 1, 1.2);
+   const tileHeight = Math.max(104, Math.round(10 + fs(32) * iconCap + 6 + labelReserve + 10 + 4));
+ 
+   return (
+-    <ScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 32}} scrollEnabled={!tileDrag}>
++    <ScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 32}} scrollEnabled={!tileDrag}>
+       <View style={{flexDirection: 'row', alignItems: 'center', marginBottom: 20}}>
+-        <Text
++        {(!extra.enabled || !extra.hideHubTitle) && <Text
+           accessibilityRole="header"
+           style={tileTitle(T)}
+           numberOfLines={1}
+           maxFontSizeMultiplier={1.2}>
+           {t('hub.title')}
+-        </Text>
+-        <ReorderLockButton on={tileReorderOn} onToggle={() => setTileReorderOn(v => !v)} />
++        </Text>}
++        {(!extra.enabled || !extra.hideHubReorder) && <ReorderLockButton on={tileReorderOn} onToggle={() => setTileReorderOn(v => !v)} />}
+       </View>
+       <View
+         onLayout={e => { gridWRef.current = e.nativeEvent.layout.width; }}
+@@ -364,7 +369,7 @@ export const HubScreen = ({singlet = false, selfId}: Props) => {
+                 </View>
+               )}
+               <Text accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{fontSize: fs(26), lineHeight: fs(32), color: T.accent, textAlign: 'center', includeFontPadding: false}} maxFontSizeMultiplier={1.2}>{tile.icon}</Text>
+-              <Text style={{fontSize: fs(11), lineHeight: fs(15), minHeight: labelReserve, fontWeight: '600', color: T.text, textAlign: 'center', textAlignVertical: 'center', includeFontPadding: false}} numberOfLines={2} maxFontSizeMultiplier={1.3}>{tile.label}</Text>
++              {(!extra.enabled || !extra.hideTileLabels) && <Text style={{fontSize: fs(11), lineHeight: fs(15), minHeight: labelReserve, fontWeight: '600', color: T.text, textAlign: 'center', textAlignVertical: 'center', includeFontPadding: false}} numberOfLines={2} maxFontSizeMultiplier={1.3}>{tile.label}</Text>}
+             </TouchableOpacity>
+           );
+         })}
+diff --git a/src/screens/JournalScreen.tsx b/src/screens/JournalScreen.tsx
+index bacb931..1fc9f93 100644
+--- a/src/screens/JournalScreen.tsx
++++ b/src/screens/JournalScreen.tsx
+@@ -1,3 +1,4 @@
++import {useExtraCustomization} from '../mods/extraCustomization';
+ import React, {useState, useMemo, useEffect, useCallback} from 'react';
+ import {View, ScrollView, TouchableOpacity, Alert, StyleSheet, AccessibilityInfo} from 'react-native';
+ import type {ScrollViewProps} from 'react-native';
+@@ -45,6 +46,7 @@ const NO_ANCHOR = {disabled: true};
+ 
+ export const JournalScreen = () => {
+   const T = useTheme();
++  const extra = useExtraCustomization();
+   const openJournal = useUiStore(s => s.openJournal);
+   const onMentionPress = useUiStore(s => s.openMemberById);
+   const onAdd = () => openJournal(null);
+@@ -72,6 +74,11 @@ export const JournalScreen = () => {
+   const [showTagResults, setShowTagResults] = useState(false);
+   const [subTab, setSubTab] = useState<JournalSubTab>('entries');
+   const [editingTemplate, setEditingTemplate] = useState<JournalTemplate | 'new' | null>(null);
++  useEffect(() => {
++    if (!extra.enabled) return;
++    if (extra.hideJournalTagFilter) { setActiveTag(null); setTagSearch(''); setShowTagResults(false); }
++    if (extra.hideJournalAuthorFilter) setActiveAuthor(null);
++  }, [extra.enabled, extra.hideJournalTagFilter, extra.hideJournalAuthorFilter]);
+ 
+   const handleSaveTemplate = async (tpl: JournalTemplate) => {
+     await saveJournalTemplates(upsertById(templates, tpl));
+@@ -185,7 +192,7 @@ export const JournalScreen = () => {
+ 
+   if (!journalUnlocked) {
+     return (
+-      <View style={{flex: 1, backgroundColor: T.bg, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32}}>
++      <View style={{flex: 1, backgroundColor: T.canvas, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32}}>
+         <Text style={{fontSize: fs(44), color: T.accent, marginBottom: 16}} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">◉</Text>
+         <Text accessibilityRole="header" style={[s.heading, {color: T.text, marginBottom: 8, fontSize: fs(22)}]}>{t('journal.locked')}</Text>
+         <Text style={{fontSize: fs(13), color: T.dim, textAlign: 'center', marginBottom: 24}}>{t('journal.enterPasswordToContinue')}</Text>
+@@ -205,13 +212,13 @@ export const JournalScreen = () => {
+   const listHeader = (
+     <>
+       <View style={s.headerRow}>
+-        <Text
++        {(!extra.enabled || !extra.hideJournalTitle) && <Text
+           accessibilityRole="header"
+           style={[s.heading, {color: T.text, flex: 1, marginRight: 8, fontSize: fs(22)}]}
+           numberOfLines={1}
+           maxFontSizeMultiplier={1.2}>
+           {t('journal.title')}
+-        </Text>
++        </Text>}
+         <TouchableOpacity
+           onPress={() => subTab === 'entries' ? onAdd() : setEditingTemplate('new')}
+           activeOpacity={0.7}
+@@ -235,7 +242,7 @@ export const JournalScreen = () => {
+         <TemplateCards templates={templates} onEdit={setEditingTemplate} />
+       ) : (
+         <>
+-          {allTags.length > 0 && (
++          {allTags.length > 0 && (!extra.enabled || !extra.hideJournalTagFilter) && (
+             <View style={{marginBottom: 8}}>
+               <View style={{flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4}}>
+                 {activeTag && (
+@@ -269,7 +276,7 @@ export const JournalScreen = () => {
+             </View>
+           )}
+ 
+-          {(activeAuthors.length > 0 || facetAuthors.length > 0) && (
++          {(activeAuthors.length > 0 || facetAuthors.length > 0) && (!extra.enabled || !extra.hideJournalAuthorFilter) && (
+             <View style={{marginBottom: 14}}>
+               <MemberPicker pools={authorPools} selected={activeAuthor} onPick={m => setActiveAuthor(activeAuthor === m.id ? null : m.id)} requireSearch selectedChips
+                 maxResults={Infinity} listMaxHeight={140} searchLabel={t('journal.searchAuthors')} />
+@@ -296,7 +303,7 @@ export const JournalScreen = () => {
+   ) : null;
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <FlashList
+         data={subTab === 'entries' ? filteredJournal : NO_ENTRIES}
+         renderItem={renderEntry}
+diff --git a/src/screens/LockScreen.tsx b/src/screens/LockScreen.tsx
+index 0b1af6d..358a759 100644
+--- a/src/screens/LockScreen.tsx
++++ b/src/screens/LockScreen.tsx
+@@ -1,4 +1,6 @@
+ import React, {useState} from 'react';
++import {useModPreferences} from '../mods/modPreferences';
++import {useDeviceUnlock} from '../mods/useDeviceUnlock';
+ import {View, Image, ScrollView, TouchableOpacity, AccessibilityInfo} from 'react-native';
+ import {KeyboardAvoidingView} from 'react-native-keyboard-controller';
+ import {Text, TextInput} from '../components/AppText';
+@@ -24,6 +26,7 @@ export const LockScreen = ({hash, legacy, systemName, onUnlock}: Props) => {
+   const [error, setError] = useState('');
+   const [checking, setChecking] = useState(false);
+   const behavior = useKeyboardBehavior();
++  const {available, prompt} = useDeviceUnlock(useModPreferences().deviceUnlock, onUnlock);
+ 
+   const submit = async () => {
+     if (checking) return;
+@@ -63,6 +66,9 @@ export const LockScreen = ({hash, legacy, systemName, onUnlock}: Props) => {
+           <TouchableOpacity onPress={submit} disabled={checking} activeOpacity={0.8} accessibilityRole="button" accessibilityLabel={t('lock.unlock')} accessibilityState={{busy: checking}} style={[entry.btn, {backgroundColor: T.accent, opacity: checking ? 0.6 : 1}]}>
+             <Text style={[entry.btnText, {color: initialOn(T.accent), fontSize: fs(15)}]}>{t('lock.unlock')}</Text>
+           </TouchableOpacity>
++          {available && <TouchableOpacity onPress={() => { void prompt(); }} activeOpacity={0.8} accessibilityRole="button" accessibilityLabel="Use device unlock" style={[entry.btn, {backgroundColor: T.surface}]}>
++            <Text style={[entry.btnText, {color: T.text, fontSize: fs(15)}]}>Use device unlock</Text>
++          </TouchableOpacity>}
+         </View>
+       </ScrollView>
+     </KeyboardAvoidingView>
+diff --git a/src/screens/MailboxScreen.tsx b/src/screens/MailboxScreen.tsx
+index cdc097e..81841b4 100644
+--- a/src/screens/MailboxScreen.tsx
++++ b/src/screens/MailboxScreen.tsx
+@@ -1,3 +1,5 @@
++import {NO_SPEAKER_ID} from '../mods/noSpeakerCore';
++import {useNoSpeaker} from '../mods/useNoSpeaker';
+ import React, {useCallback, useEffect, useState} from 'react';
+ import {View, TouchableOpacity, Alert, AccessibilityInfo} from 'react-native';
+ import {KeyboardAwareScrollView} from 'react-native-keyboard-controller';
+@@ -27,6 +29,7 @@ const mailboxLocked = (m?: Member): boolean => !!m && secretSet(m.mailboxPasswor
+ 
+ export const MailboxScreen = ({onBack}: Props) => {
+   const T = useTheme();
++  const noSpeaker = useNoSpeaker();
+   const members = useAppStore(s => s.members);
+   const {t} = useTranslation();
+   const fs = fontScale(T);
+@@ -41,6 +44,9 @@ export const MailboxScreen = ({onBack}: Props) => {
+   const [lockInput, setLockInput] = useState('');
+   const [composing, setComposing] = useState(false);
+   const [fromId, setFromId] = useState('');
++  useEffect(() => {
++    if (!noSpeaker.enabled && fromId === NO_SPEAKER_ID) setFromId('');
++  }, [noSpeaker.enabled, fromId]);
+   const [toId, setToId] = useState('');
+   const [text, setText] = useState('');
+   const [checking, setChecking] = useState(false);
+@@ -156,7 +162,7 @@ export const MailboxScreen = ({onBack}: Props) => {
+     const owner = byId(openId);
+     const msgs = inboxMessages(notes, openId);
+     return (
+-      <View style={{flex: 1, backgroundColor: T.bg}}>
++      <View style={{flex: 1, backgroundColor: T.canvas}}>
+         <BackHeader title={t('mailbox.inboxOf', {name: owner?.name || '?'})} titleSize={18} onBack={() => setOpenId(null)} right={
+           <TouchableOpacity onPress={() => { setLockInput(''); setLockManage(true); }} activeOpacity={0.7}
+             accessibilityRole="button" accessibilityLabel={t('mailbox.lockTitle')} accessibilityValue={{text: mailboxLocked(owner) ? t('mailbox.locked') : t('mailbox.unlocked')}} style={{padding: 6}} hitSlop={{top: 8, bottom: 8, left: 8, right: 8}}>
+@@ -164,14 +170,14 @@ export const MailboxScreen = ({onBack}: Props) => {
+           </TouchableOpacity>
+         } />
+         <KeyboardAwareScrollView style={{flex: 1}} contentContainerStyle={{padding: 16, paddingTop: 4, paddingBottom: 24}} keyboardShouldPersistTaps="handled" bottomOffset={24}>
+-          {msgs.length > 0 ? msgs.map(n => <MessageCard key={n.id} note={n} author={byId(n.authorId)} onTogglePin={togglePin} onDelete={del} />) : (
++          {msgs.length > 0 ? msgs.map(n => <MessageCard key={n.id} note={n} author={n.authorId === NO_SPEAKER_ID ? noSpeaker.member : byId(n.authorId)} onTogglePin={togglePin} onDelete={del} />) : (
+             <View style={{alignItems: 'center', paddingVertical: 40}}>
+               <Text style={{fontSize: fs(13), color: T.muted}}>{t('mailbox.emptyInbox')}</Text>
+             </View>
+           )}
+           <View style={{backgroundColor: T.surface, borderRadius: 10, borderWidth: 1, borderColor: T.border, padding: 12, marginTop: 8}}>
+             <Text accessibilityRole="header" style={{fontSize: fs(11), color: T.dim, marginBottom: 6}}>{t('mailbox.replyFrom', {name: owner?.name || '?'})}</Text>
+-            <MemberChips active={active} activeFacets={activeFacets} selected={fromId} onSelect={setFromId} />
++            <MemberChips active={active} activeFacets={activeFacets} selected={fromId} onSelect={setFromId} noSpeaker={noSpeaker.enabled ? noSpeaker.member : undefined} />
+             <View style={{flexDirection: 'row', gap: 8, alignItems: 'flex-end', marginTop: 8}}>
+               <TextInput value={text} onChangeText={setText} placeholder={t('mailbox.messagePlaceholder')} placeholderTextColor={T.muted} accessibilityLabel={t('mailbox.messagePlaceholder')} multiline
+                 style={{flex: 1, backgroundColor: T.bg, color: T.text, borderWidth: 1, borderColor: T.border, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8, fontSize: fs(13), minHeight: 48, textAlignVertical: 'top'}} />
+@@ -190,7 +196,7 @@ export const MailboxScreen = ({onBack}: Props) => {
+   }
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <BackHeader title={t('mailbox.title')} onBack={onBack} right={
+         <TouchableOpacity onPress={() => {setComposing(c => !c); setToId(''); }} activeOpacity={0.7} accessibilityRole="button" accessibilityLabel={composing ? t('common.cancel') : t('mailbox.compose')} accessibilityState={{expanded: composing}}
+           hitSlop={{top: 8, bottom: 8}} style={{backgroundColor: composing ? T.surface : T.accentBg, borderWidth: 1, borderColor: composing ? T.border : `${T.accent}40`, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7}}>
+@@ -201,7 +207,7 @@ export const MailboxScreen = ({onBack}: Props) => {
+         {composing && (
+           <View style={{backgroundColor: T.surface, borderRadius: 10, borderWidth: 1, borderColor: T.border, padding: 12, marginBottom: 16}}>
+             <Text accessibilityRole="header" style={{fontSize: fs(11), color: T.dim, marginBottom: 6}}>{t('mailbox.from')}</Text>
+-            <MemberChips active={active} activeFacets={activeFacets} selected={fromId} onSelect={setFromId} />
++            <MemberChips active={active} activeFacets={activeFacets} selected={fromId} onSelect={setFromId} noSpeaker={noSpeaker.enabled ? noSpeaker.member : undefined} />
+             <Text accessibilityRole="header" style={{fontSize: fs(11), color: T.dim, marginTop: 10, marginBottom: 6}}>{t('mailbox.to')}</Text>
+             <MemberChips active={active} activeFacets={activeFacets} selected={toId} onSelect={setToId} allowAll excludeId={fromId} />
+             <TextInput value={text} onChangeText={setText} placeholder={t('mailbox.messagePlaceholder')} placeholderTextColor={T.muted} accessibilityLabel={t('mailbox.messagePlaceholder')} multiline
+@@ -250,7 +256,7 @@ export const MailboxScreen = ({onBack}: Props) => {
+   );
+ };
+ 
+-function MemberChips({selected, onSelect, allowAll = false, excludeId, active, activeFacets}: {selected: string; onSelect: (id: string) => void; allowAll?: boolean; excludeId?: string; active: Member[]; activeFacets: Member[]}) {
++function MemberChips({selected, onSelect, allowAll = false, excludeId, active, activeFacets, noSpeaker}: {selected: string; onSelect: (id: string) => void; allowAll?: boolean; excludeId?: string; active: Member[]; activeFacets: Member[]; noSpeaker?: Member}) {
+   const T = useTheme();
+   const {t} = useTranslation();
+   const fs = fontScale(T);
+@@ -266,6 +272,7 @@ function MemberChips({selected, onSelect, allowAll = false, excludeId, active, a
+   );
+   return (
+     <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 4}}>
++      {noSpeaker && chip(noSpeaker)}
+       {allowAll && active.length > 0 && (
+         <TouchableOpacity onPress={() => onSelect(ALL_RECIPIENTS)} activeOpacity={0.7}
+           accessibilityRole="button" accessibilityState={{selected: selected === ALL_RECIPIENTS}} accessibilityLabel={allLabel}
+diff --git a/src/screens/MembersScreen.tsx b/src/screens/MembersScreen.tsx
+index 0fd15b2..452e33d 100644
+--- a/src/screens/MembersScreen.tsx
++++ b/src/screens/MembersScreen.tsx
+@@ -29,6 +29,7 @@ import {DisplayOptionsSheet} from './members/DisplayOptionsSheet';
+ import {DeletedMembersFooter} from './members/DeletedMembersFooter';
+ import {MembersEmpty} from './members/MembersEmpty';
+ import {countByTab, filterMembers, letterIndex, railLettersFor, tabOf} from './members/memberList';
++import {useExtraCustomization} from '../mods/extraCustomization';
+ 
+ const TAB_TEXT: Record<MemberTab, {add: string; addShort: string; count: string; countFiltered: string}> = {
+   active: {add: 'members.add', addShort: 'modal.member', count: 'members.countFronters', countFiltered: 'members.countFiltered'},
+@@ -42,6 +43,7 @@ interface Props {
+ 
+ export const MembersScreen = ({archiveOnly = false}: Props) => {
+   const T = useTheme();
++  const extra = useExtraCustomization();
+   const savedSortMode = useAppStore(s => s.appSettings.memberSortMode);
+   const savedListFields = useAppStore(s => s.appSettings.memberListFields);
+   const openNewMember = useUiStore(s => s.openNewMember);
+@@ -100,6 +102,12 @@ export const MembersScreen = ({archiveOnly = false}: Props) => {
+     return () => clearTimeout(timer);
+   }, [browseGroups]);
+   const searchRef = useRef<React.ComponentRef<typeof TextInput>>(null);
++  useEffect(() => {
++    if (!extra.enabled) return;
++    if (extra.hideMemberGroupFilter) setActiveGroup(null);
++    if (extra.hideMemberTagFilter) setActiveTag(null);
++    if (extra.hideMemberSearch) { setQuery(''); searchRef.current?.clear(); }
++  }, [extra.enabled, extra.hideMemberGroupFilter, extra.hideMemberTagFilter, extra.hideMemberSearch]);
+   const listRef = useRef<FlashListRef<Member>>(null);
+   const [showTop, setShowTop] = useState(false);
+   const scrollToTop = (animated: boolean) => {
+@@ -361,11 +369,11 @@ export const MembersScreen = ({archiveOnly = false}: Props) => {
+         counts={tabCounts}
+         right={showReorder ? <ReorderLockButton on={reorderOn} onToggle={() => setReorderOn(v => !v)} /> : undefined} />
+ 
+-      <SortChips value={sortMode} onChange={changeSortMode} />
+-      <GroupFilterChips groups={groups} choices={groupChoices} active={activeGroup} onChange={setActiveGroup} />
+-      <TagFilterChips tags={allTags} active={activeTag} onChange={setActiveTag} />
++      {(!extra.enabled || !extra.hideMemberSort) && <SortChips value={sortMode} onChange={changeSortMode} />}
++      {(!extra.enabled || !extra.hideMemberGroupFilter) && <GroupFilterChips groups={groups} choices={groupChoices} active={activeGroup} onChange={setActiveGroup} />}
++      {(!extra.enabled || !extra.hideMemberTagFilter) && <TagFilterChips tags={allTags} active={activeTag} onChange={setActiveTag} />}
+ 
+-      {tabMembers.length > 3 && (
++      {tabMembers.length > 3 && (!extra.enabled || !extra.hideMemberSearch) && (
+         <TextInput ref={searchRef} defaultValue="" onChangeText={setQuery} accessibilityLabel={t('members.search')} placeholder={t('members.search')} placeholderTextColor={T.muted}
+           autoCorrect={false} autoComplete="off" spellCheck={false} textContentType="none"
+           style={[ms.search, {backgroundColor: T.surface, color: T.text, borderColor: T.border, fontSize: fs(13)}]} />
+@@ -390,7 +398,7 @@ export const MembersScreen = ({archiveOnly = false}: Props) => {
+         keyExtractor={(m: Member) => m.id}
+         extraData={flashExtraData}
+         maintainVisibleContentPosition={{disabled: true}}
+-        contentContainerStyle={{padding: 16, paddingBottom: 32, backgroundColor: T.bg}}
++        contentContainerStyle={{padding: 16, paddingBottom: 32, backgroundColor: T.canvas}}
+         keyboardShouldPersistTaps="handled"
+         scrollEnabled={!dragging}
+         onScroll={e => setShowTop((e.nativeEvent.contentOffset?.y || 0) > 500)}
+@@ -405,7 +413,7 @@ export const MembersScreen = ({archiveOnly = false}: Props) => {
+         }
+       />
+       <AlphaRail show={showRail} letters={railLetters} color={T.dim} onJump={jumpToLetter} />
+-      {showTop && (
++      {showTop && (!extra.enabled || !extra.hideMemberBackToTop) && (
+         <TouchableOpacity onPress={() => scrollToTop(true)} activeOpacity={0.8} accessibilityRole="button" accessibilityLabel={t('members.backToTop')}
+           style={{position: 'absolute', right: 16, bottom: 24, width: 44, height: 44, borderRadius: 22, backgroundColor: T.accent, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 4, elevation: 4}}>
+           <Text accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{fontSize: fs(20), fontWeight: '700', color: T.bg}} allowFontScaling={false}>↑</Text>
+diff --git a/src/screens/MirrorScreen.tsx b/src/screens/MirrorScreen.tsx
+index e7af171..beb2386 100644
+--- a/src/screens/MirrorScreen.tsx
++++ b/src/screens/MirrorScreen.tsx
+@@ -1,3 +1,4 @@
++import {useModPreferences} from '../mods/modPreferences';
+ import React, {useEffect, useMemo, useState} from 'react';
+ import {View, Modal, Platform, ScrollView, FlatList, TouchableOpacity, ActivityIndicator, StatusBar, AccessibilityInfo} from 'react-native';
+ import {useSafeAreaInsets} from 'react-native-safe-area-context';
+@@ -8,8 +9,8 @@ import {mirrorMembersOf, mirrorJournalOf, mirrorPlannerOf, mirrorStrokesOf, mirr
+ import {NO_MIRROR_GROUPS, groupsDataOf, mirrorFieldDefs, mirrorToMember, searchMirrorMembers, sortMirrorAppointments, sortMirrorJournal, toBrowserGroups, toBrowserMembers} from '../network/mirror/view';
+ import {useMirrorFeed} from '../hooks/useMirrorFeed';
+ import {SystemProfileCard} from '../components/SystemProfileCard';
+-import {fontScale} from '../theme';
+-import {useTheme} from '../themeContext';
++import {fontScale, profileWindowTheme} from '../theme';
++import {ThemeProvider, useTheme} from '../themeContext';
+ import {JournalEntry, WhiteboardStroke, fmtTime} from '../utils';
+ import {GroupBrowser} from '../components/GroupBrowser';
+ import {useAppStore} from '../store/appStore';
+@@ -41,12 +42,15 @@ const FEATURE_LABEL_KEY: Partial<Record<MirrorFeature, string>> = {
+ const NO_JOURNAL: JournalEntry[] = [];
+ 
+ export const MirrorScreen = ({visible, peerId, displayName, feature, onClose}: Props) => {
+-  const T = useTheme();
++  const {profilePalettes} = useModPreferences();
++  const baseT = useTheme();
+   const groupSortMode = useAppStore(s => s.appSettings.groupSortMode);
+   const {t} = useTranslation();
+-  const fs = fontScale(T);
++  const fs = fontScale(baseT);
+   const insets = useSafeAreaInsets();
+   const {entry, memberCache, memberMedia, groupCache, requesting, request} = useMirrorFeed(visible, peerId, feature);
++  const systemProfile = feature === 'systemProfile' && !entry?.none ? mirrorProfileOf(entry?.data) : null;
++  const T = profileWindowTheme(baseT, profilePalettes ? systemProfile?.profilePalette : undefined);
+   const [browseId, setBrowseId] = useState<string | null>(null);
+   const [viewMemberId, setViewMemberId] = useState<string | null>(null);
+   const [memberSearch, setMemberSearch] = useState('');
+@@ -177,6 +181,7 @@ export const MirrorScreen = ({visible, peerId, displayName, feature, onClose}: P
+       return (
+         <SystemProfileCard
+           name={sp?.name || displayName}
++          palette={sp?.profilePalette}
+           description={sp?.description}
+           avatar={media[MIRROR_SYSTEM_AVATAR_ID]}
+           banner={media[MIRROR_SYSTEM_BANNER_ID]}
+@@ -222,6 +227,7 @@ export const MirrorScreen = ({visible, peerId, displayName, feature, onClose}: P
+   };
+ 
+   return (
++    <ThemeProvider value={T}>
+     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+       <View style={{flex: 1, backgroundColor: T.bg}}>
+         <View style={{flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingTop: Platform.OS === 'ios' ? 12 + insets.top : 12 + Math.max(StatusBar.currentHeight || 0, insets.top), paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: T.border}}>
+@@ -290,5 +296,6 @@ export const MirrorScreen = ({visible, peerId, displayName, feature, onClose}: P
+         />
+       </View>
+     </Modal>
++    </ThemeProvider>
+   );
+ };
+diff --git a/src/screens/NetworkScreen.tsx b/src/screens/NetworkScreen.tsx
+index ad3e708..a84b006 100644
+--- a/src/screens/NetworkScreen.tsx
++++ b/src/screens/NetworkScreen.tsx
+@@ -350,7 +350,7 @@ export const NetworkScreen = () => {
+   );
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <View style={{flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: T.border}} accessibilityRole="tablist">
+         <TabBtn selected={tab} onSelect={setTab} id="friends" label={t('network.tabFriends')} />
+         <TabBtn selected={tab} onSelect={setTab} id="privacy" label={t('network.tabPrivacy')} />
+diff --git a/src/screens/PlannerScreen.tsx b/src/screens/PlannerScreen.tsx
+index acdd86a..6a82408 100644
+--- a/src/screens/PlannerScreen.tsx
++++ b/src/screens/PlannerScreen.tsx
+@@ -87,7 +87,7 @@ export const PlannerScreen = ({onBack}: Props) => {
+   );
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <BackHeader title={t('planner.title')} onBack={onBack} />
+ 
+       <ScrollView style={{flex: 1}} contentContainerStyle={{padding: 16, paddingTop: 4, paddingBottom: 32}}>
+diff --git a/src/screens/PollsScreen.tsx b/src/screens/PollsScreen.tsx
+index 9b9bbfe..672ea2d 100644
+--- a/src/screens/PollsScreen.tsx
++++ b/src/screens/PollsScreen.tsx
+@@ -1,3 +1,6 @@
++import {useModPreferences} from '../mods/modPreferences';
++import {NO_SPEAKER_ID, withNoSpeaker} from '../mods/noSpeakerCore';
++import {useNoSpeaker} from '../mods/useNoSpeaker';
+ import React, {useState, useEffect, useCallback, useMemo} from 'react';
+ import {View, ScrollView, TouchableOpacity, Alert} from 'react-native';
+ import {KeyboardAvoidingView} from 'react-native-keyboard-controller';
+@@ -17,34 +20,42 @@ import {logError} from '../utils/log';
+ import {castPollVote, createPoll, defaultVoterId, pollOptionPercent, pollVoterCount, togglePollClosed} from '../polls/polls';
+ import type {PollDraft} from '../polls/polls';
+ 
++type ArchivablePoll = MemberPoll & {archived?: boolean};
++
+ type NewPoll = Omit<PollDraft, 'targetId' | 'createdBy'>;
+ 
+ const BLANK_POLL: NewPoll = {question: '', options: ['', ''], hideVoters: false, multiChoice: false};
+ 
+ export const PollsScreen = () => {
+   const T = useTheme();
++  const noSpeaker = useNoSpeaker();
++  const archiveEnabled = useModPreferences().archivePolls;
++  const [showArchived, setShowArchived] = useState(false);
+   const members = useAppStore(s => s.members);
+   const front = useAppStore(s => s.front);
+   const {t} = useTranslation();
+   const fs = fontScale(T);
+   const behavior = useKeyboardBehavior();
+-  const voterPools = useMemo(() => memberFacetPools(members, t), [members, t]);
+-  const [polls, setPolls] = useState<MemberPoll[]>([]);
++  const voterPools = useMemo(() => withNoSpeaker(memberFacetPools(members, t), noSpeaker.member, noSpeaker.enabled), [members, t, noSpeaker.member, noSpeaker.enabled]);
++  const [polls, setPolls] = useState<ArchivablePoll[]>([]);
+   const [showCreate, setShowCreate] = useState(false);
+   const [draft, setDraft] = useState<NewPoll>(BLANK_POLL);
+   const patch = (p: Partial<NewPoll>) => setDraft(d => ({...d, ...p}));
+   const {question, options, hideVoters, multiChoice} = draft;
+   const [voterId, setVoterId] = useState(() => defaultVoterId(members, front));
++  useEffect(() => {
++    if (!noSpeaker.enabled && voterId === NO_SPEAKER_ID) setVoterId(defaultVoterId(members, front));
++  }, [noSpeaker.enabled, voterId, members, front]);
+   const [voterPickerOpen, setVoterPickerOpen] = useState(false);
+ 
+-  const load = useCallback(() => { store.get<MemberPoll[]>(KEYS.polls, []).then(p => setPolls(p || [])).catch(e => logError('polls', e)); }, []);
++  const load = useCallback(() => { store.get<ArchivablePoll[]>(KEYS.polls, []).then(p => setPolls(p || [])).catch(e => logError('polls', e)); }, []);
+ 
+   useEffect(() => {
+     load();
+     return NetworkManager.onSyncApplied(load);
+   }, [load]);
+ 
+-  const savePolls = (updated: MemberPoll[]) => {
++  const savePolls = (updated: ArchivablePoll[]) => {
+     setPolls(updated);
+     store.set(KEYS.polls, updated).catch((e: unknown) => { reportSaveError(e); load(); });
+   };
+@@ -71,6 +82,9 @@ export const PollsScreen = () => {
+ 
+   const toggleClose = (pollId: string) => savePolls(polls.map(p => (p.id === pollId ? togglePollClosed(p) : p)));
+ 
++  const setArchived = (id: string, archived: boolean) => savePolls(polls.map(p => p.id === id ? {...p, archived} : p));
++  const visiblePolls = archiveEnabled ? polls.filter(p => !!p.archived === showArchived) : polls;
++
+   const deletePoll = (id: string) => {
+     Alert.alert(t('polls.deletePoll'), t('polls.deletePollMsg'), [
+       {text: t('common.cancel'), style: 'cancel'},
+@@ -78,7 +92,7 @@ export const PollsScreen = () => {
+     ]);
+   };
+ 
+-  const getName = (id: string) => members.find(m => m.id === id)?.name || '?';
++  const getName = (id: string) => id === NO_SPEAKER_ID ? noSpeaker.member.name : members.find(m => m.id === id)?.name || '?';
+ 
+   return (
+     <KeyboardAvoidingView style={{flex: 1}} behavior={behavior}>
+@@ -132,12 +146,17 @@ export const PollsScreen = () => {
+         </View>
+       )}
+ 
++      {archiveEnabled && (
++        <TouchableOpacity onPress={() => setShowArchived(!showArchived)} accessibilityRole="button" accessibilityState={{selected: showArchived}} style={{alignSelf: 'flex-start', marginHorizontal: 16, marginBottom: 10}}>
++          <Text style={{fontSize: fs(12), color: T.accent}}>{showArchived ? 'Show active polls' : 'Show archived polls'}</Text>
++        </TouchableOpacity>
++      )}
+       <ScrollView style={{flex: 1}} contentContainerStyle={{padding: 16, paddingTop: 0}}>
+-        {polls.length === 0 ? (
++        {visiblePolls.length === 0 ? (
+           <View style={{alignItems: 'center', paddingVertical: 48}}>
+-            <Text style={{fontSize: fs(13), color: T.dim}}>{t('polls.noPolls')}</Text>
++            <Text style={{fontSize: fs(13), color: T.dim}}>{archiveEnabled && showArchived ? 'No archived polls.' : t('polls.noPolls')}</Text>
+           </View>
+-        ) : polls.map(poll => {
++        ) : visiblePolls.map(poll => {
+           const voterCount = pollVoterCount(poll);
+           const isClosed = !!poll.closedAt;
+           return (
+@@ -170,7 +189,12 @@ export const PollsScreen = () => {
+                 );
+               })}
+ 
+-              <View style={{flexDirection: 'row', gap: 12, marginTop: 6}}>
++              <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 6}}>
++                {archiveEnabled && (
++                  <TouchableOpacity hitSlop={{top: 12, bottom: 12, left: 6, right: 6}} onPress={() => setArchived(poll.id, !poll.archived)} activeOpacity={0.7} accessibilityRole="button">
++                    <Text style={{fontSize: fs(11), color: T.accent}}>{poll.archived ? 'Restore poll' : 'Archive poll'}</Text>
++                  </TouchableOpacity>
++                )}
+                 <TouchableOpacity hitSlop={{top: 12, bottom: 12, left: 6, right: 6}} onPress={() => toggleClose(poll.id)} activeOpacity={0.7} accessibilityRole="button">
+                   <Text style={{fontSize: fs(11), color: T.accent}}>{isClosed ? t('polls.reopenPoll') : t('polls.closePoll')}</Text>
+                 </TouchableOpacity>
+diff --git a/src/screens/ProfileScreen.tsx b/src/screens/ProfileScreen.tsx
+index d37ccb9..4b56fe9 100644
+--- a/src/screens/ProfileScreen.tsx
++++ b/src/screens/ProfileScreen.tsx
+@@ -1,8 +1,9 @@
++import {useModPreferences} from '../mods/modPreferences';
+ import React, {useState, useMemo} from 'react';
+ import {View, ScrollView, StyleSheet, TouchableOpacity, Image} from 'react-native';
+ import {Text} from '../components/AppText';
+ import {useTranslation} from 'react-i18next';
+-import {Fonts, fontScale, initialOn, profileTheme} from '../theme';
++import {Fonts, fontScale, initialOn, profileWindowTheme, normalizeProfilePalette} from '../theme';
+ import {ThemeProvider, useTheme} from '../themeContext';
+ import {AccentText} from '../components/AccentText';
+ import {RichText} from '../components/MarkdownRenderer';
+@@ -19,7 +20,8 @@ interface Props {
+ }
+ 
+ export const ProfileScreen = ({member}: Props) => {
+-  const T = useTheme();
++  const {profilePalettes} = useModPreferences();
++  const baseT = useTheme();
+   const onEditProfile = useUiStore(s => s.openProfileEditor);
+   const openCustomFront = useUiStore(s => s.openCustomFront);
+   const onAddStatus = () => openCustomFront(null);
+@@ -28,15 +30,15 @@ export const ProfileScreen = ({member}: Props) => {
+   const members = useAppStore(s => s.members);
+   const statuses = singletStatuses(members);
+   const {t} = useTranslation();
+-  const fs = fontScale(T);
++  const fs = fontScale(baseT);
+   const [subTab, setSubTab] = useState<SubTab>('profile');
+   const activeIds = allFrontMemberIds(front);
+-  const bgColor = member?.profileBg && isValidHex(member.color) ? member.color : null;
+-  const bgOn = !!bgColor;
+-  const P = useMemo(() => (bgColor ? profileTheme(T, bgColor) : T), [bgColor, T]);
++  const bgOn = (profilePalettes && !!normalizeProfilePalette(member?.profilePalette)) || (!!member?.profileBg && isValidHex(member.color));
++  const P = useMemo(() => profileWindowTheme(baseT, profilePalettes ? member?.profilePalette : undefined, member?.profileBg ? member.color : undefined), [baseT, profilePalettes, member?.profilePalette, member?.profileBg, member?.color]);
++  const T = profilePalettes && subTab === 'profile' ? P : baseT;
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <View style={{paddingHorizontal: 16, paddingTop: 16}}>
+         <View style={{flexDirection: 'row', alignItems: 'center'}}>
+           <Text accessibilityRole="header" style={[s.heading, {color: T.text, flex: 1, fontSize: fs(22)}]} numberOfLines={1} maxFontSizeMultiplier={1.2}>
+@@ -61,7 +63,7 @@ export const ProfileScreen = ({member}: Props) => {
+       </View>
+ 
+       {subTab === 'profile' && (
+-        <ScrollView style={{flex: 1, backgroundColor: P.bg}} contentContainerStyle={{paddingBottom: 140}}>
++        <ScrollView style={{flex: 1, backgroundColor: P.canvas}} contentContainerStyle={{paddingBottom: 140}}>
+           {member?.banner ? (
+             <Image source={{uri: member.banner}} accessibilityElementsHidden importantForAccessibility="no" style={{width: '100%', aspectRatio: 3}} resizeMode="cover" />
+           ) : null}
+diff --git a/src/screens/RetroHistoryScreen.tsx b/src/screens/RetroHistoryScreen.tsx
+index ca82f31..b2316a2 100644
+--- a/src/screens/RetroHistoryScreen.tsx
++++ b/src/screens/RetroHistoryScreen.tsx
+@@ -174,7 +174,7 @@ export const RetroHistoryScreen = ({onBack, editIndex, editEntry, singlet = fals
+   const detailTiers = FRONT_TIER_KEYS.filter(tier => tier === 'primary' || (!singlet && drafts[tier].ids.length > 0));
+ 
+   return (
+-    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 40}} keyboardShouldPersistTaps="handled" bottomOffset={24}>
++    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 40}} keyboardShouldPersistTaps="handled" bottomOffset={24}>
+       <View style={{flexDirection: 'row', alignItems: 'center', marginBottom: 16}}>
+         <TouchableOpacity onPress={onBack} activeOpacity={0.7} accessibilityRole="button" accessibilityLabel={t('common.back')} hitSlop={{top: 9, bottom: 9, left: 9, right: 9}} style={{padding: 4, marginRight: 12}}>
+           <Text accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{fontSize: fs(18), color: T.dim}}>←</Text>
+diff --git a/src/screens/ShareScreen.tsx b/src/screens/ShareScreen.tsx
+index 185d7b3..5adf306 100644
+--- a/src/screens/ShareScreen.tsx
++++ b/src/screens/ShareScreen.tsx
+@@ -22,7 +22,7 @@ export const ShareScreen = () => {
+   const [section, setSection] = useState<Section>('export');
+   const shown = (id: Section) => (section === id ? undefined : HIDDEN);
+   return (
+-    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={share.content} keyboardShouldPersistTaps="handled" bottomOffset={24}>
++    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={share.content} keyboardShouldPersistTaps="handled" bottomOffset={24}>
+       <View style={{flexDirection: 'row', gap: 6, marginBottom: 4}}>
+         {SECTIONS.map(s => (
+           <ChoiceBtn key={s.id} label={t(s.key)} selected={section === s.id} onPress={() => setSection(s.id)}
+diff --git a/src/screens/StatsScreen.tsx b/src/screens/StatsScreen.tsx
+index 8e8c234..1695ef6 100644
+--- a/src/screens/StatsScreen.tsx
++++ b/src/screens/StatsScreen.tsx
+@@ -94,7 +94,7 @@ export const StatsScreen = ({singlet = false, selfId}: Props) => {
+   };
+ 
+   return (
+-    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 40}} bottomOffset={24}>
++    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 40}} bottomOffset={24}>
+       <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 16}}>
+         <RangeBtn selected={range} onSelect={setRange} id="all" label={t('stats.allTime')} />
+         <RangeBtn selected={range} onSelect={setRange} id="7d" label={t('stats.last7')} />
+diff --git a/src/screens/StatusScreen.tsx b/src/screens/StatusScreen.tsx
+index 5071d79..29dc791 100644
+--- a/src/screens/StatusScreen.tsx
++++ b/src/screens/StatusScreen.tsx
+@@ -37,7 +37,7 @@ export const StatusScreen = ({selfId}: Props) => {
+ 
+   return (
+     <View style={{flex: 1}}>
+-      <ScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 140}}>
++      <ScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 140}}>
+         <View style={{marginBottom: 16}}>
+           <Text accessibilityRole="header" style={[s.heading, {color: T.text, marginBottom: 10, fontSize: fs(22)}]} numberOfLines={1} maxFontSizeMultiplier={1.2}>
+             {t('status.current')}
+diff --git a/src/screens/SystemMapScreen.tsx b/src/screens/SystemMapScreen.tsx
+index 872556c..cac5f40 100644
+--- a/src/screens/SystemMapScreen.tsx
++++ b/src/screens/SystemMapScreen.tsx
+@@ -325,7 +325,7 @@ export const SystemMapScreen = ({onViewMember, onRelCountChange, focus}: Props)
+   );
+ 
+   return (
+-    <View ref={hostRef} onLayout={measureHost} style={{flex: 1, backgroundColor: T.bg}}>
++    <View ref={hostRef} onLayout={measureHost} style={{flex: 1, backgroundColor: T.canvas}}>
+       <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 16, paddingVertical: 10}}>
+         {toolBtn(t('systemMap.addMember'), () => { setShowMemberPicker(true); setMemberPickerSearch(''); measureHost(); }, false, addableCount === 0)}
+         {toolBtn(t('systemMap.connections'), () => setShowConnections(true))}
+diff --git a/src/screens/WhiteboardScreen.tsx b/src/screens/WhiteboardScreen.tsx
+index 963ebb1..1ce2122 100644
+--- a/src/screens/WhiteboardScreen.tsx
++++ b/src/screens/WhiteboardScreen.tsx
+@@ -381,7 +381,7 @@ export const WhiteboardScreen = ({onBack}: Props) => {
+   const paths = useMemo(() => strokes.map(s => ({id: s.id, ...strokeAttrs(s)})), [strokes]);
+ 
+   return (
+-    <View style={{flex: 1, backgroundColor: T.bg}}>
++    <View style={{flex: 1, backgroundColor: T.canvas}}>
+       <WhiteboardHeader onBack={onBack} onUndo={undo} onZoom={zoomBy} onClear={clearAll} hasStrokes={strokes.length > 0} />
+ 
+       <WhiteboardToolbar tool={tool} onTool={selectTool} width={width} onWidth={setWidth} color={color} />
+diff --git a/src/screens/chat/ChannelList.tsx b/src/screens/chat/ChannelList.tsx
+index 7df4b53..98ddcdf 100644
+--- a/src/screens/chat/ChannelList.tsx
++++ b/src/screens/chat/ChannelList.tsx
+@@ -236,7 +236,7 @@ export const ChannelList = ({activeChannelId, onOpen, onActiveGone, onCleared}:
+   );
+ 
+   return (
+-    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 32}} bottomOffset={24}>
++    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 32}} bottomOffset={24}>
+       <View style={{flexDirection: 'row', alignItems: 'center', marginBottom: 10}}>
+         <Text accessibilityRole="header" style={sectionLabel(T, {flex: 1})}>{t('chat.channels')}</Text>
+         <ReorderLockButton on={reorderOn} onToggle={() => setReorderOn(v => !v)} />
+diff --git a/src/screens/systemManager/GroupBrowsePane.tsx b/src/screens/systemManager/GroupBrowsePane.tsx
+index a6ab488..4cc58b6 100644
+--- a/src/screens/systemManager/GroupBrowsePane.tsx
++++ b/src/screens/systemManager/GroupBrowsePane.tsx
+@@ -161,7 +161,7 @@ export const GroupBrowsePane = ({header, hideRootTitle, onViewMember, onEdit}: {
+   ) : undefined;
+ 
+   return (
+-    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 120}} bottomOffset={24}>
++    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 120}} bottomOffset={24}>
+       {header}
+       <GroupBrowser
+         groups={groups}
+diff --git a/src/screens/systemManager/GroupTreeEditor.tsx b/src/screens/systemManager/GroupTreeEditor.tsx
+index 8117d5d..3588ebf 100644
+--- a/src/screens/systemManager/GroupTreeEditor.tsx
++++ b/src/screens/systemManager/GroupTreeEditor.tsx
+@@ -242,7 +242,7 @@ export const GroupTreeEditor = ({header, onBrowse}: {header?: React.ReactNode; o
+   const noSelection = selectedIds.length === 0;
+ 
+   return (
+-    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.bg}} contentContainerStyle={{padding: 16, paddingBottom: 120}} keyboardShouldPersistTaps="handled" scrollEnabled={!dragging} bottomOffset={24}>
++    <KeyboardAwareScrollView style={{flex: 1, backgroundColor: T.canvas}} contentContainerStyle={{padding: 16, paddingBottom: 120}} keyboardShouldPersistTaps="handled" scrollEnabled={!dragging} bottomOffset={24}>
+       {header}
+       <Text style={{fontSize: fs(11), color: T.dim, marginBottom: 14, lineHeight: fs(18)}}>{t('systemManager.desc')}</Text>
+       <View style={{flexDirection: 'row', marginBottom: 12}}>
+diff --git a/src/services/friendAlerts.ts b/src/services/friendAlerts.ts
+index 2987106..ef97ffe 100644
+--- a/src/services/friendAlerts.ts
++++ b/src/services/friendAlerts.ts
+@@ -7,6 +7,7 @@ import {friendNotifyLevel, isAcceptedFriend} from '../network/friendState';
+ import {frontShareLines} from '../network/frontShare';
+ import {useAppStore} from '../store/appStore';
+ import i18n from '../i18n/i18n';
++import {notificationsAllowed} from './restMode';
+ import {ANDROID_BASE, durSuffix} from './notify';
+ 
+ const FRIEND_ALERT_CHANNEL_ID = 'plural-space-friend-alerts';
+@@ -22,6 +23,7 @@ const setupFriendAlertChannel = async () => {
+ };
+ 
+ export const showFriendUpdateAlert = async (f: Friend) => {
++  if (!(await notificationsAllowed())) return;
+   if (!NetworkManager.getState().enabled) return;
+   if (friendNotifyLevel(f) === 'off') return;
+   const s = f.lastStatus;
+diff --git a/src/services/frontNotification.ts b/src/services/frontNotification.ts
+index 07f6a93..b52ea2b 100644
+--- a/src/services/frontNotification.ts
++++ b/src/services/frontNotification.ts
+@@ -10,6 +10,8 @@ import {MAX_NOTIF_FRIENDS, Friend, FrontShare} from '../network/types';
+ import {friendNotifyLevel} from '../network/friendState';
+ import {frontShareLines} from '../network/frontShare';
+ import i18n from '../i18n/i18n';
++import {isResting, nextAllowedNotification} from '../model/restMode';
++import {notificationSettings} from './restMode';
+ import {ANDROID_BASE, durSuffix, timestampTrigger} from './notify';
+ import {FRIEND_ALERT_PREFIX} from './friendAlerts';
+ 
+@@ -118,6 +120,7 @@ export const clearFrontDismissGuard = () => {
+ 
+ export const noteFrontNotifDismissed = async (notification?: {data?: Record<string, unknown>} | null) => {
+   if (Platform.OS !== 'android') return;
++  if (isResting((await notificationSettings())?.restMode)) return;
+   const postedAt = Number(notification?.data?.postedAt) || 0;
+   if (postedAt && lastFrontPostedAt && postedAt < lastFrontPostedAt) return;
+   try {
+@@ -209,7 +212,8 @@ const syncFriendNotifications = async (desired: FriendNotif[], ownWhen: number)
+ };
+ 
+ const releaseFgsIfUnbindable = async (): Promise<boolean> => {
+-  const canBindFgs = fgsBound || AppState.currentState === 'active' || Number(Platform.Version) < 31;
++  const restEnabled = (await notificationSettings())?.restMode?.enabled;
++  const canBindFgs = !restEnabled && (fgsBound || AppState.currentState === 'active' || Number(Platform.Version) < 31);
+   if (fgsBound && !canBindFgs) {
+     try { await notifee.stopForegroundService(); } catch (e) { logError('notif', e); }
+     fgsBound = false;
+@@ -258,6 +262,12 @@ export const showFrontNotification = async (
+   systemName = 'Plural Star',
+ ) => {
+   try {
++    const settings = await notificationSettings();
++    if (settings?.notificationsEnabled === false || settings?.persistentFrontNotif === false || isResting(settings?.restMode) ||
++        (settings?.restMode?.enabled && (Platform.OS === 'ios' || Number(Platform.Version) < 26))) {
++      await clearFrontNotification(false);
++      return;
++    }
+     if (Platform.OS === 'ios') {
+       await updateFriendsLiveActivity(buildFriendLines().join('\n'));
+       await updateFrontLiveActivity(front, members, systemName);
+@@ -311,8 +321,17 @@ export const scheduleFrontNotificationRefresh = async (
+       await cancelFrontNotificationRefresh();
+       return;
+     }
++    const settings = await notificationSettings();
++    if (settings?.notificationsEnabled === false || settings?.persistentFrontNotif === false ||
++        (settings?.restMode?.enabled && Number(Platform.Version) < 26)) {
++      await cancelFrontNotificationRefresh();
++      return;
++    }
++    const now = Date.now();
++    const timestamp = nextAllowedNotification(settings?.restMode, isResting(settings?.restMode, now) ? now : now + intervalMinutes * 60 * 1000);
++    if (timestamp === null) { await cancelFrontNotificationRefresh(); return; }
+     await setupNotificationChannel();
+-    const trigger = timestampTrigger(Date.now() + intervalMinutes * 60 * 1000);
++    const trigger = timestampTrigger(timestamp);
+     await notifee.createTriggerNotification(
+       {
+         id: NOTIF_ID,
+@@ -349,7 +368,8 @@ export const reassertFrontNotification = async () => {
+     if (now - lastReassert < 60000) return;
+     lastReassert = now;
+     const state = await loadPersistentFrontState();
+-    if (!state || !state.front) return;
++    if (!state || !state.front || isResting(state.settings?.restMode) ||
++        (state.settings?.restMode?.enabled && Number(Platform.Version) < 26)) return;
+     const sig = frontStructureSig(state.front);
+     if (frontDismissGuard !== null && frontDismissGuard === sig) return;
+     const content = buildFrontContent(state.front, state.members);
+@@ -370,14 +390,14 @@ export const cancelFrontNotificationRefresh = async () => {
+   }
+ };
+ 
+-export const clearFrontNotification = async () => {
++export const clearFrontNotification = async (cancelRefresh = true) => {
+   try {
+     if (Platform.OS === 'ios') {
+       await endFrontLiveActivity();
+       return;
+     }
+-    try { await notifee.cancelTriggerNotification(NOTIF_ID); } catch (e) { logError('notif', e); }
+-    await notifee.cancelNotification(NOTIF_ID);
++    try { if (cancelRefresh) await notifee.cancelTriggerNotification(NOTIF_ID); } catch (e) { logError('notif', e); }
++    await notifee.cancelDisplayedNotification(NOTIF_ID);
+     await notifee.cancelNotification(FRONT_SUMMARY_ID);
+     await cancelStaleFriendNotifs(new Set());
+     if (fgsBound) { try { await notifee.stopForegroundService(); } catch (e) { logError('notif', e); } }
+diff --git a/src/services/messageNotifications.ts b/src/services/messageNotifications.ts
+index f9f34c2..44ab9df 100644
+--- a/src/services/messageNotifications.ts
++++ b/src/services/messageNotifications.ts
+@@ -5,13 +5,15 @@ import {log} from '../utils/log';
+ import i18n from '../i18n/i18n';
+ import {REMINDER_ANDROID, setupReminderChannel} from './notify';
+ 
++import {notificationsAllowed} from './restMode';
++
+ const NOTEBOARD_NOTIF_ID = 'ps-noteboard-unread';
+ 
+ export const showNoteboardNotification = async (
+   entries: {memberName: string; unreadCount: number}[],
+ ) => {
+   try {
+-    if (!entries || entries.length === 0) return;
++    if (!entries || entries.length === 0 || !(await notificationsAllowed())) return false;
+     if (Platform.OS === 'android') await setupReminderChannel();
+     const totalNotes = entries.reduce((sum, e) => sum + e.unreadCount, 0);
+     const title = i18n.t('notification.noteboardUnreadTitle', {count: totalNotes});
+@@ -27,8 +29,10 @@ export const showNoteboardNotification = async (
+         style: {type: AndroidStyle.BIGTEXT, text: bigLines},
+       },
+     });
++    return true;
+   } catch (e) {
+     log.error('notifications', 'Noteboard notification error:', e);
++    return false;
+   }
+ };
+ 
+@@ -46,6 +50,7 @@ export const showChatPingNotification = async (
+   preview: string,
+ ) => {
+   try {
++    if (!(await notificationsAllowed())) return;
+     if (Platform.OS === 'android') await setupReminderChannel();
+     const safePreview = truncateRunes((preview || '').replace(/\s+/g, ' ').trim(), 140);
+     const title = i18n.t('notification.chatPingTitle', {
+diff --git a/src/services/reminders.ts b/src/services/reminders.ts
+index 655081d..622cfbd 100644
+--- a/src/services/reminders.ts
++++ b/src/services/reminders.ts
+@@ -1,5 +1,9 @@
+ import notifee, {TimestampTrigger, RepeatFrequency} from 'react-native-notify-kit';
+ import {Platform} from 'react-native';
++import {isResting} from '../model/restMode';
++import type {RestMode} from '../model/restMode';
++import type {PlannerReminderRepeat} from '../model/types';
++import {notificationSettings} from './restMode';
+ import {PlannerData, plannerNextOccurrence, parseClock, fmtTime} from '../utils';
+ import {log} from '../utils/log';
+ import i18n from '../i18n/i18n';
+@@ -10,7 +14,10 @@ const FRONT_CHECK_NOTIF_ID = 'ps-front-check';
+ export const scheduleFrontCheckReminder = async (intervalHours: number, singlet = false) => {
+   try {
+     await cancelFrontCheckReminder();
+-    if (!intervalHours || intervalHours <= 0) return;
++    if (!Number.isInteger(intervalHours) || intervalHours < 1) return;
++    const settings = await notificationSettings();
++    if (settings?.notificationsEnabled === false) return;
++    const now = Date.now();
+     const title = singlet
+       ? `◈ ${i18n.t('notification.statusCheck')}`
+       : `◈ ${i18n.t('notification.frontCheck')}`;
+@@ -21,7 +28,7 @@ export const scheduleFrontCheckReminder = async (intervalHours: number, singlet
+     if (Platform.OS === 'android') {
+       await setupReminderChannel();
+       const trigger: TimestampTrigger = {
+-        ...timestampTrigger(Date.now() + intervalHours * 60 * 60 * 1000, RepeatFrequency.HOURLY),
++        ...timestampTrigger(now + intervalHours * 60 * 60 * 1000, RepeatFrequency.HOURLY),
+         repeatInterval: Math.max(1, Math.round(intervalHours)),
+       };
+       await notifee.createTriggerNotification(
+@@ -31,8 +38,8 @@ export const scheduleFrontCheckReminder = async (intervalHours: number, singlet
+       return;
+     }
+ 
+-    if (intervalHours === 1) {
+-      const trigger = timestampTrigger(Date.now() + 60 * 60 * 1000, RepeatFrequency.HOURLY);
++    if (intervalHours === 1 && !settings?.restMode?.enabled) {
++      const trigger = timestampTrigger(now + 60 * 60 * 1000, RepeatFrequency.HOURLY);
+       await notifee.createTriggerNotification(
+         {id: FRONT_CHECK_NOTIF_ID, title, body},
+         trigger,
+@@ -42,8 +49,31 @@ export const scheduleFrontCheckReminder = async (intervalHours: number, singlet
+ 
+     const slots = 24 % intervalHours === 0 ? 24 / intervalHours : 1;
+     const effectiveInterval = 24 % intervalHours === 0 ? intervalHours : 24;
++    const local = new Date(now);
+     for (let i = 0; i < slots; i++) {
+-      const trigger = timestampTrigger(Date.now() + effectiveInterval * (i + 1) * 60 * 60 * 1000, RepeatFrequency.DAILY);
++      // Each daily series needs a distinct local clock. Elapsed hours can duplicate
++      // or omit slots across DST; a normalized gap time would change the series clock.
++      const hour = (local.getHours() + effectiveInterval * (i + 1)) % 24;
++      let timestamp: number | null = null;
++      for (let day = 0; day < 3; day++) {
++        const date = new Date(now);
++        date.setDate(local.getDate() + day);
++        date.setHours(hour, local.getMinutes(), local.getSeconds(), local.getMilliseconds());
++        if (date.getHours() !== hour || date.getMinutes() !== local.getMinutes()) continue;
++        if (date.getTime() <= now) {
++          // setHours picks the first occurrence of an ambiguous clock time.
++          const tomorrow = new Date(date);
++          tomorrow.setDate(tomorrow.getDate() + 1);
++          const repeated = new Date(date.getTime() + (tomorrow.getTimezoneOffset() - date.getTimezoneOffset()) * 60000);
++          if (repeated.getTime() <= now || repeated.toDateString() !== date.toDateString()
++            || repeated.getHours() !== hour || repeated.getMinutes() !== local.getMinutes()) continue;
++          date.setTime(repeated.getTime());
++        }
++        if (!isResting(settings?.restMode, date.getTime())) timestamp = date.getTime();
++        break;
++      }
++      if (timestamp === null) continue;
++      const trigger = timestampTrigger(timestamp, RepeatFrequency.DAILY);
+       await notifee.createTriggerNotification(
+         {id: `${FRONT_CHECK_NOTIF_ID}-${i}`, title, body},
+         trigger,
+@@ -75,6 +105,32 @@ const nativeRepeatFor = (repeat: string | undefined): RepeatFrequency | undefine
+ };
+ 
+ const ARMED_OCCURRENCES = 6;
++const NATIVE_SEARCH_MS = 370 * 86400000;
++
++const clockMillis = (timestamp: number): number => {
++  const date = new Date(timestamp);
++  return ((date.getHours() * 60 + date.getMinutes()) * 60 + date.getSeconds()) * 1000;
++};
++
++const nextNotificationOccurrence = (
++  anchor: number,
++  repeat: PlannerReminderRepeat | undefined,
++  after: number,
++  restMode?: RestMode,
++  offsetMs = 0,
++  clock?: readonly [number, number],
++  limit = after + NATIVE_SEARCH_MS,
++): number | null => {
++  // Cover a full DST cycle, without looping forever for permanently quiet series.
++  for (;;) {
++    const occurrence = plannerNextOccurrence(anchor, repeat, after, clock);
++    if (occurrence === null || !Number.isFinite(occurrence) || occurrence <= after) return null;
++    if (!nativeRepeatFor(repeat)) return occurrence;
++    if (occurrence > limit) return null;
++    if (!isResting(restMode, occurrence - offsetMs)) return occurrence;
++    after = occurrence;
++  }
++};
+ 
+ export const cancelMedicalReminders = async () => {
+   await cancelTriggersWithPrefix(MED_ID_PREFIX);
+@@ -86,20 +142,27 @@ export const reschedulePlannerNotifications = async (planner: PlannerData | null
+   await cancelTriggersWithPrefix(PLAN_REM_ID_PREFIX);
+   if (!planner) return;
+   try {
++    const settings = await notificationSettings();
++    if (settings?.notificationsEnabled === false) return;
+     await setupReminderChannel();
+     const now = Date.now();
+ 
+     for (const appt of planner.appointments || []) {
+-      if (appt.reminderMinutesBefore == null) continue;
++      if (appt.reminderMinutesBefore == null || !Number.isFinite(appt.reminderMinutesBefore) || appt.reminderMinutesBefore < 0) continue;
+       const offsetMs = appt.reminderMinutesBefore * 60 * 1000;
+       const native = nativeRepeatFor(appt.repeat);
+-      const armed = appt.repeat && !native ? ARMED_OCCURRENCES : 1;
++      const armed = appt.repeat ? ARMED_OCCURRENCES : 1;
++      const alertClock = ((clockMillis(appt.time) - offsetMs) % 86400000 + 86400000) % 86400000;
++      const searchLimit = Math.max(now + offsetMs, appt.time) + NATIVE_SEARCH_MS;
+       let after = now + offsetMs;
+       for (let k = 0; k < armed; k++) {
+-        const occurrence = plannerNextOccurrence(appt.time, appt.repeat, after);
++        const occurrence = nextNotificationOccurrence(appt.time, appt.repeat, after, settings?.restMode, offsetMs, undefined, searchLimit);
+         if (occurrence == null) break;
+         after = occurrence;
+-        const trigger = timestampTrigger(occurrence - offsetMs, native);
++        if (isResting(settings?.restMode, occurrence - offsetMs)) continue;
++        // A DST-shifted alert is a one-off; seed the native series at its normal clock.
++        const repeating = native && clockMillis(occurrence - offsetMs) === alertClock ? native : undefined;
++        const trigger = timestampTrigger(occurrence - offsetMs, repeating);
+         await notifee.createTriggerNotification(
+           {
+             id: `${PLAN_APPT_ID_PREFIX}${appt.id}${k > 0 ? `-${k}` : ''}`,
+@@ -111,6 +174,7 @@ export const reschedulePlannerNotifications = async (planner: PlannerData | null
+           },
+           trigger,
+         );
++        if (repeating) break;
+       }
+     }
+ 
+@@ -121,16 +185,19 @@ export const reschedulePlannerNotifications = async (planner: PlannerData | null
+         const clock = parseClock(rem.times[i]);
+         if (!clock) continue;
+         const [hh, mm] = clock;
+-        const anchor = new Date(rem.startDate ?? rem.createdAt);
+-        anchor.setHours(hh, mm, 0, 0);
++        if (hh > 23 || mm > 59) continue;
++        const anchor = rem.startDate ?? rem.createdAt;
++        const searchLimit = Math.max(now, anchor) + NATIVE_SEARCH_MS;
+         const native = nativeRepeatFor(repeat);
+-        const armed = native || repeat === 'once' ? 1 : ARMED_OCCURRENCES;
++        const armed = repeat === 'once' ? 1 : ARMED_OCCURRENCES;
+         let after = now;
+         for (let k = 0; k < armed; k++) {
+-          const occurrence = plannerNextOccurrence(anchor.getTime(), repeat, after);
++          const occurrence = nextNotificationOccurrence(anchor, repeat, after, settings?.restMode, 0, clock, searchLimit);
+           if (occurrence == null) break;
+           after = occurrence;
+-          const trigger = timestampTrigger(occurrence, native);
++          if (isResting(settings?.restMode, occurrence)) continue;
++          const repeating = native && clockMillis(occurrence) === (hh * 60 + mm) * 60000 ? native : undefined;
++          const trigger = timestampTrigger(occurrence, repeating);
+           await notifee.createTriggerNotification(
+             {
+               id: `${PLAN_REM_ID_PREFIX}${rem.id}-${i}${k > 0 ? `-${k}` : ''}`,
+@@ -140,6 +207,7 @@ export const reschedulePlannerNotifications = async (planner: PlannerData | null
+             },
+             trigger,
+           );
++          if (repeating) break;
+         }
+       }
+     }
+diff --git a/src/services/restMode.ts b/src/services/restMode.ts
+new file mode 100644
+index 0000000..eed4497
+--- /dev/null
++++ b/src/services/restMode.ts
+@@ -0,0 +1,21 @@
++import {NativeModules, Platform} from 'react-native';
++import type {AppSettings} from '../model/types';
++import {clockMinutes, isResting} from '../model/restMode';
++import {store, KEYS} from '../storage';
++
++export const notificationSettings = () => store.get<AppSettings>(KEYS.settings, null);
++
++export const notificationsAllowed = async (): Promise<boolean> => {
++  const settings = await notificationSettings();
++  return settings?.notificationsEnabled !== false && !isResting(settings?.restMode);
++};
++
++export const syncNotificationSettings = async (settings: AppSettings): Promise<void> => {
++  if (Platform.OS !== 'android' || !NativeModules.RestMode) return;
++  await NativeModules.RestMode.configure(
++    settings.notificationsEnabled !== false,
++    settings.restMode?.enabled === true,
++    clockMinutes(settings.restMode?.start) ?? -1,
++    clockMinutes(settings.restMode?.end) ?? -1,
++  );
++};
+diff --git a/src/store/actions.ts b/src/store/actions.ts
+index e8d2f4a..a180bbc 100644
+--- a/src/store/actions.ts
++++ b/src/store/actions.ts
+@@ -9,10 +9,13 @@ import type {CustomPalette} from '../theme';
+ import {LIGHT_PALETTE} from '../theme';
+ import {deleteAvatar} from '../utils/mediaUtils';
+ import {migrateInlineChatMedia, rebaseChatMessageMedia} from '../utils/mediaMigrations';
++import {syncPluralKitFront} from '../mods/pluralKitSync';
+ import {reschedulePlannerNotifications} from '../services/reminders';
+ import {stampSettings} from '../sync/settingsMerge';
+ import {mailCountsFor} from '../mailbox/mailbox';
+ import {useAppStore} from './appStore';
++import {commitAppSettings} from './settings';
++import {removeBackgroundImage, saveBackgroundImageFromUri} from '../utils/backgroundImage';
+ 
+ export const loadChatMessages = async (channels: ChatChannel[]) => {
+   const {setAllChatMessages} = useAppStore.getState();
+@@ -121,11 +124,8 @@ export const savePlanner = async (d: PlannerData) => {
+ };
+ 
+ export const selectPalette = async (id: string) => {
+-  const {appSettings, setActivePaletteId, setAppSettings} = useAppStore.getState();
+-  setActivePaletteId(id);
+-  const updated = stampSettings(appSettings, {...appSettings, activePaletteId: id, lightMode: id === LIGHT_PALETTE.id});
+-  setAppSettings(updated);
+-  await store.set(KEYS.settings, updated);
++  await commitAppSettings(current => ({...current, activePaletteId: id, lightMode: id === LIGHT_PALETTE.id}));
++  useAppStore.getState().setActivePaletteId(id);
+   await store.set(KEYS.lightMode, id === LIGHT_PALETTE.id);
+ };
+ 
+@@ -196,6 +196,7 @@ export const updateFront = async (primary: FrontTier, coFront: FrontTier, coCons
+   setFront(finalFront);
+   await store.set(KEYS.front, finalFront);
+   await saveHistory(newHistory);
++  syncPluralKitFront(finalFront?.primary.memberIds || []);
+ 
+   if (finalFront) {
+     const allFrontIds = allFrontMemberIds(finalFront);
+@@ -341,20 +342,36 @@ export const addJournalEntry = async (e: JournalEntry) => {
+ };
+ 
+ export const saveAppSettings = async (s: AppSettings) => {
+-  const {appSettings, setAppSettings} = useAppStore.getState();
++  const {appSettings} = useAppStore.getState();
+   const d = stampSettings(appSettings, s);
+   const gpsJustEnabled = d.gpsEnabled && !appSettings.gpsEnabled;
+   const gpsJustDisabled = !d.gpsEnabled && appSettings.gpsEnabled;
+   const filesJustEnabled = d.filesEnabled && !appSettings.filesEnabled;
+   setDateOrder(d.dateOrder);
+-  setAppSettings(d);
+-  await store.set(KEYS.settings, d);
++  // The background is saved independently, like the palette controls. A settings
++  // draft opened before an image change must not restore a deleted filename.
++  await commitAppSettings(current => ({...d, backgroundImage: current.backgroundImage}));
+   if (d.language) { changeLanguage(d.language); await store.set(KEYS.language, d.language); }
+   if (gpsJustDisabled) await dropGpsPlaces();
+   if (gpsJustEnabled) { await requestGPSPermission(); }
+   if (filesJustEnabled) { await requestFilesPermission(); }
+ };
+ 
++export const changeBackgroundImage = async (sourceUri?: string) => {
++  const next = sourceUri ? await saveBackgroundImageFromUri(sourceUri) : undefined;
++  let previous: string | undefined;
++  try {
++    await commitAppSettings(current => {
++      previous = current.backgroundImage;
++      return {...current, backgroundImage: next};
++    });
++  } catch (e) {
++    await removeBackgroundImage(next);
++    throw e;
++  }
++  await removeBackgroundImage(previous);
++};
++
+ const resolveSelfMember = async (selfMemberId: string | undefined): Promise<Member> => {
+   const {members, system} = useAppStore.getState();
+   const existing = findSelfMember(members, selfMemberId);
+@@ -401,10 +418,8 @@ export const applyFrontState = async (f: FrontState | null, since?: number) => {
+   await store.set(KEYS.front, next);
+ };
+ 
+-const patchAppSettings = async (patch: Partial<AppSettings>) => {
+-  const {appSettings, setAppSettings} = useAppStore.getState();
+-  const next = stampSettings(appSettings, {...appSettings, ...patch}); setAppSettings(next); await store.set(KEYS.settings, next);
+-};
++const patchAppSettings = (patch: Partial<AppSettings>) =>
++  commitAppSettings(current => ({...current, ...patch}));
+ 
+ export const saveMemberListFields = (next: NonNullable<AppSettings['memberListFields']>) => patchAppSettings({memberListFields: next});
+ 
+diff --git a/src/store/settings.ts b/src/store/settings.ts
+new file mode 100644
+index 0000000..70b1e4c
+--- /dev/null
++++ b/src/store/settings.ts
+@@ -0,0 +1,19 @@
++import type {AppSettings} from '../model/types';
++import {KEYS, store} from '../storage';
++import {stampSettings} from '../sync/settingsMerge';
++import {useAppStore} from './appStore';
++
++let pending: Promise<void> = Promise.resolve();
++
++// Read live settings when each write starts, and publish only after it succeeds.
++// A failed save must neither delete the current image nor block later changes.
++export const commitAppSettings = (update: (current: AppSettings) => AppSettings): Promise<void> => {
++  const save = pending.then(async () => {
++    const current = useAppStore.getState().appSettings;
++    const next = stampSettings(current, update(current));
++    await store.set(KEYS.settings, next);
++    useAppStore.getState().setAppSettings(next);
++  });
++  pending = save.catch(() => {});
++  return save;
++};
+diff --git a/src/theme.ts b/src/theme.ts
+index 966ece1..c705f54 100644
+--- a/src/theme.ts
++++ b/src/theme.ts
+@@ -1,9 +1,11 @@
+ import {Platform} from 'react-native';
+ import type {FrontTierKey} from './utils';
+-import {deriveColors, profileColors, readableAccentColor, DARK_PALETTE} from './themeColors';
++import {deriveColors, profileColors, readableAccentColor, DARK_PALETTE, normalizeProfilePalette} from './themeColors';
+ import type {ThemeColorSet} from './themeColors';
+ 
+ export {hexToRgb, initialOn, ensureReadable, textFloor, inkOn, DARK_PALETTE, LIGHT_PALETTE, BUILTIN_PALETTES, MAX_CUSTOM_PALETTES, PALETTE} from './themeColors';
++export {normalizeProfilePalette, sameProfilePalette} from './themeColors';
++export type {ProfilePalette} from './themeColors';
+ export type {CustomPalette} from './themeColors';
+ 
+ export interface ThemeColors extends ThemeColorSet {
+@@ -14,6 +16,13 @@ export const deriveTheme = (bg: string, accent: string, text: string, mid: strin
+ 
+ export const profileTheme = (base: ThemeColors, color: string): ThemeColors => ({...base, ...profileColors(base, color)});
+ 
++export const profileWindowTheme = (base: ThemeColors, palette: unknown, legacyColor?: string): ThemeColors => {
++  const p = normalizeProfilePalette(palette);
++  if (p) return {...deriveTheme(p.bg, p.accent, p.text, p.mid), textScale: base.textScale};
++  if (typeof legacyColor === 'string' && /^#[0-9a-f]{6}$/i.test(legacyColor)) return profileTheme(base, legacyColor);
++  return base;
++};
++
+ export const DEFAULT_THEME: ThemeColors = deriveTheme(DARK_PALETTE.bg, DARK_PALETTE.accent, DARK_PALETTE.text, DARK_PALETTE.mid);
+ 
+ export const scaledFont = (textScale?: number) => (s: number) => Math.round(s * (textScale || 1));
+diff --git a/src/themeColors.ts b/src/themeColors.ts
+index ce21ac2..b9d90a5 100644
+--- a/src/themeColors.ts
++++ b/src/themeColors.ts
+@@ -1,5 +1,6 @@
+ export interface ThemeColorSet {
+   bg: string;
++  canvas: string;
+   surface: string;
+   card: string;
+   border: string;
+@@ -28,6 +29,26 @@ export interface CustomPalette {
+   mid: string;
+ }
+ 
++export type ProfilePalette = Pick<CustomPalette, 'bg' | 'accent' | 'text' | 'mid'>;
++
++// Store colors on the profile so it is independent of the owner's saved palettes.
++// Also validate palettes received from friends or restored from backups.
++export const normalizeProfilePalette = (value: unknown): ProfilePalette | undefined => {
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
++  const p = value as Record<string, unknown>;
++  const hex = (v: unknown): v is string => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v);
++  if (!hex(p.bg) || !hex(p.accent) || !hex(p.text) || !hex(p.mid)) return undefined;
++  return {bg: p.bg.toUpperCase(), accent: p.accent.toUpperCase(), text: p.text.toUpperCase(), mid: p.mid.toUpperCase()};
++};
++
++export const sameProfilePalette = (a: unknown, b: unknown): boolean => {
++  const left = normalizeProfilePalette(a);
++  const right = normalizeProfilePalette(b);
++  return left && right
++    ? left.bg === right.bg && left.accent === right.accent && left.text === right.text && left.mid === right.mid
++    : !left && !right;
++};
++
+ export const hexToRgb = (hex: string): [number, number, number] => {
+   const raw = String(hex ?? '').replace('#', '');
+   const h = (raw.length === 3 ? raw.split('').map(c => c + c).join('') : raw).padEnd(6, '0');
+@@ -107,6 +128,7 @@ export const deriveColors = (bg: string, accent: string, text: string, mid: stri
+   const opacity = isLight ? 0.15 : 0.12;
+   return {
+     bg,
++    canvas: bg,
+     surface: mix(bg, mid, isLight ? 0.04 : 0.08),
+     card: mix(bg, mid, isLight ? 0.07 : 0.14),
+     border: mix(bg, mid, isLight ? 0.12 : 0.20),
+@@ -133,6 +155,7 @@ export const profileColors = (base: Pick<ThemeColorSet, 'accent' | 'danger' | 's
+   const readable = (c: string, min: number) => ensureReadable(ensureReadable(c, surface, min), color, min);
+   return {
+     bg: color,
++    canvas: color,
+     surface,
+     card: color,
+     border: mix(color, ink, 0.3),
+diff --git a/src/utils/backgroundImage.ts b/src/utils/backgroundImage.ts
+new file mode 100644
+index 0000000..2c927de
+--- /dev/null
++++ b/src/utils/backgroundImage.ts
+@@ -0,0 +1,31 @@
++import {BACKGROUND_DIR, downscaleOrCopy, ensureDir, fs, removeIfExists, sniffImageExt} from './mediaFiles';
++
++export const backgroundImageUri = (filename?: string): string | undefined =>
++  typeof filename === 'string' && /^background-[a-z0-9-]+\.(png|gif)$/.test(filename)
++    ? `file://${BACKGROUND_DIR}/${filename}`
++    : undefined;
++
++export const removeBackgroundImage = async (filename?: string): Promise<void> => {
++  const uri = backgroundImageUri(filename);
++  if (!uri) return;
++  await removeIfExists(uri.slice('file://'.length));
++};
++
++export const saveBackgroundImageFromUri = async (sourceUri: string): Promise<string> => {
++  if (!sourceUri.startsWith('file://') && !sourceUri.startsWith('content://')) throw new Error('Invalid background image');
++  await ensureDir(BACKGROUND_DIR);
++  const filename = `background-${Date.now()}-${Math.random().toString(36).slice(2)}.png`;
++  try {
++    await downscaleOrCopy(sourceUri, `${BACKGROUND_DIR}/${filename}`, 1920);
++    const path = `${BACKGROUND_DIR}/${filename}`;
++    if (sniffImageExt(await fs.readFile(path, 'base64')) === 'gif') {
++      const gif = filename.replace(/\.png$/, '.gif');
++      await fs.mv(path, `${BACKGROUND_DIR}/${gif}`);
++      return gif;
++    }
++    return filename;
++  } catch (e) {
++    await removeBackgroundImage(filename);
++    throw e;
++  }
++};
+diff --git a/src/utils/confirmSteps.ts b/src/utils/confirmSteps.ts
+index 2972676..fa244c5 100644
+--- a/src/utils/confirmSteps.ts
++++ b/src/utils/confirmSteps.ts
+@@ -1,5 +1,6 @@
+ import {Alert} from 'react-native';
+ import i18n from '../i18n/i18n';
++import {modPreferences} from '../mods/modPreferences';
+ 
+ export interface ConfirmStep {
+   title: string;
+@@ -8,6 +9,15 @@ export interface ConfirmStep {
+ }
+ 
+ export const confirmSteps = (steps: ConfirmStep[], onConfirm: () => void, onCancel?: () => void): void => {
++  if (steps.length > 1 && modPreferences.getSnapshot().singleConfirm) {
++    const first = steps[0];
++    const last = steps[steps.length - 1];
++    Alert.alert(first.title, [...new Set(steps.map(step => step.message).filter(Boolean))].join('\n\n'), [
++      {text: i18n.t('common.cancel'), style: 'cancel', onPress: onCancel},
++      {text: last.action, style: 'destructive', onPress: onConfirm},
++    ]);
++    return;
++  }
+   const [step, ...rest] = steps;
+   if (!step) {
+     onConfirm();
+diff --git a/src/utils/mediaFiles.ts b/src/utils/mediaFiles.ts
+index 673fe9a..cd4cad0 100644
+--- a/src/utils/mediaFiles.ts
++++ b/src/utils/mediaFiles.ts
+@@ -12,6 +12,8 @@ export const BIO_IMAGE_DIR = `${DOCUMENT_DIR}/ps_bio_images`;
+ export const CHAT_MEDIA_DIR = `${DOCUMENT_DIR}/ps_chat_media`;
+ export const MIRROR_GIF_DIR = `${DOCUMENT_DIR}/ps_mirror_gifs`;
+ 
++export const BACKGROUND_DIR = `${DOCUMENT_DIR}/ps_backgrounds`;
++
+ export const AVATAR_MAX = 256;
+ 
+ type ImageExt = 'jpg' | 'png' | 'gif' | 'webp';
+@@ -84,11 +86,11 @@ export const writeBase64 = async (dir: string, name: string, data: string): Prom
+ export const safeExt = (ext: string): string => ext.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
+ 
+ export const downscaleOrCopy = async (sourceUri: string, destPath: string, max = AVATAR_MAX): Promise<string> => {
+-  const readPath = filePathOf(sourceUri);
++  const readPath = sourceUri.startsWith('content://') ? sourceUri : filePathOf(sourceUri);
+   let bytes = await fs.readFile(readPath, 'base64');
+   if (sniffImageExt(bytes) !== 'gif') {
+     try {
+-      const resized = await ImageResizer.createResizedImage(`file://${readPath}`, max, max, 'PNG', 100, 0);
++      const resized = await ImageResizer.createResizedImage(readPath.startsWith('content://') ? readPath : `file://${readPath}`, max, max, 'PNG', 100, 0);
+       const resizedPath = filePathOf(resized.uri);
+       bytes = await fs.readFile(resizedPath, 'base64');
+       await removeIfExists(resizedPath);
+@@ -101,5 +103,5 @@ export const downscaleOrCopy = async (sourceUri: string, destPath: string, max =
+ };
+ 
+ export const clearAllMedia = async (): Promise<void> => {
+-  for (const dir of [AVATAR_DIR, AVATAR_FULL_DIR, CHAT_MEDIA_DIR, BIO_IMAGE_DIR, BANNER_DIR, MIRROR_GIF_DIR]) await removeIfExists(dir);
++  for (const dir of [AVATAR_DIR, AVATAR_FULL_DIR, CHAT_MEDIA_DIR, BIO_IMAGE_DIR, BANNER_DIR, MIRROR_GIF_DIR, BACKGROUND_DIR]) await removeIfExists(dir);
+ };
+diff --git a/src/utils/mediaUtils.ts b/src/utils/mediaUtils.ts
+index 33825b4..695df19 100644
+--- a/src/utils/mediaUtils.ts
++++ b/src/utils/mediaUtils.ts
+@@ -195,4 +195,3 @@ export const saveAvatarFromUri = async (memberId: string, sourceUri: string): Pr
+   }
+   return downscaleOrCopy(sourceUri, `${AVATAR_DIR}/${memberId}.png`);
+ };
+-
+diff --git a/src/utils/members.ts b/src/utils/members.ts
+index 527be40..9d995e6 100644
+--- a/src/utils/members.ts
++++ b/src/utils/members.ts
+@@ -1,3 +1,4 @@
++import {normalizeProfilePalette} from '../themeColors';
+ import i18n from '../i18n/i18n';
+ import type {Member, MemberSortMode} from '../model/types';
+ import {PALETTE} from '../themeColors';
+@@ -49,6 +50,8 @@ export const cloneMemberFrom = (f: Member, sel: CloneSelection): Member => ({
+   role: sel.role ? (f.role || '') : '',
+   color: sel.color ? f.color : PALETTE[0],
+   proxy: sel.color ? trimMemberProxy(f.proxy) : undefined,
++  profileBg: sel.color ? f.profileBg : undefined,
++  profilePalette: sel.color ? normalizeProfilePalette(f.profilePalette) : undefined,
+   description: sel.description ? (f.description || '') : '',
+   tags: [],
+   groupIds: [],
+diff --git a/src/utils/recurrence.ts b/src/utils/recurrence.ts
+index e46b2b9..73e911a 100644
+--- a/src/utils/recurrence.ts
++++ b/src/utils/recurrence.ts
+@@ -30,15 +30,26 @@ export const plannerOccursOnDay = (anchorTs: number, repeat: PlannerReminderRepe
+   }
+ };
+ 
+-export const plannerNextOccurrence = (anchorTs: number, repeat: PlannerReminderRepeat | undefined, after: number): number | null => {
+-  if (repeat == null || repeat === 'once') return anchorTs > after ? anchorTs : null;
++export const plannerNextOccurrence = (
++  anchorTs: number,
++  repeat: PlannerReminderRepeat | undefined,
++  after: number,
++  clock?: readonly [number, number],
++): number | null => {
+   const a = new Date(anchorTs);
+   const probe = new Date(after);
++  if (!Number.isFinite(a.getTime()) || !Number.isFinite(probe.getTime())) return null;
++  const [hour, minute] = clock ?? [a.getHours(), a.getMinutes()];
++  if (repeat == null || repeat === 'once') {
++    if (clock) a.setHours(hour, minute, 0, 0);
++    return a.getTime() > after ? a.getTime() : null;
++  }
+   probe.setHours(0, 0, 0, 0);
+   for (let i = 0; i < 800; i++) {
+     if (plannerOccursOnDay(anchorTs, repeat, probe)) {
+       const cand = new Date(probe);
+-      cand.setHours(a.getHours(), a.getMinutes(), a.getSeconds(), 0);
++      // Keep the requested clock separate from an anchor normalized through a DST gap.
++      cand.setHours(hour, minute, clock ? 0 : a.getSeconds(), 0);
+       if (cand.getTime() > after) return cand.getTime();
+     }
+     probe.setDate(probe.getDate() + 1);

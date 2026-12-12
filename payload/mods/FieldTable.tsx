@@ -3,7 +3,7 @@ import {ScrollView, Text, View} from 'react-native';
 import {RichText} from '../components/MarkdownRenderer';
 import {useTheme} from '../themeContext';
 import {useExtraCustomization} from './extraCustomization';
-import {sparkleCss} from './sparkleScriptCore';
+import {parseFieldCss} from './fieldCss';
 import {parseFieldTables} from './fieldTablesCore';
 
 const viewKeys = new Set(['backgroundColor', 'borderColor', 'borderWidth', 'borderRadius', 'padding', 'paddingTop', 'paddingBottom', 'paddingLeft', 'paddingRight']);
@@ -12,7 +12,7 @@ function styles(css: string) {
   const view: Record<string, string | number> = {}; const text: Record<string, string | number> = {};
   for (const declaration of css.split(';')) {
     try {
-      const parsed = sparkleCss(declaration);
+      const parsed = parseFieldCss(declaration);
       for (const [key, value] of Object.entries(parsed)) {
         if (typeof value === 'number' && (!Number.isFinite(value) || value < 0 || value > 500)) continue;
         if ((key === 'color' || key === 'backgroundColor' || key === 'borderColor') && (typeof value !== 'string' || !/^(#[0-9a-f]{3,8}|[a-z]+)$/i.test(value))) continue;

@@ -435,6 +435,7 @@ public final class MainActivity extends Activity {
                 () -> bundle != null ? new FileInputStream(bundle) : matching == null ? getAssets().open("payloads/wallpaper-storage.bundle") : matching.open("wallpaper-storage.bundle"),
                 () -> matching == null ? getAssets().open("payloads/wallpaper-storage.dex") : matching.open("wallpaper-storage.dex"),
                 matching == null ? () -> getAssets().open("payloads/primary.dex") : matching.info.getJSONObject("files").has("primary.dex") ? () -> matching.open("primary.dex") : null,
+                matching != null && matching.info.getJSONObject("files").has("extra.dex") ? () -> matching.open("extra.dex") : null,
                 useThemedIcon ? ThemedIcon.create(this, source) : java.util.Collections.emptyMap(),
                 info.optBoolean("native_music", false),
                 SigningIdentity.load(), note -> updateUi(() -> status.setText(note)));

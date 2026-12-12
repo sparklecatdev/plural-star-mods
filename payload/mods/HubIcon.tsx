@@ -23,6 +23,7 @@ const paths: Record<string, string> = {
   share: 'M12 4v11 M8 8l4-4 4 4 M4 14v6h16v-6',
   credits: 'M12 3l2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6-4.3-4.2 6-.9z',
   discord: 'M6 6c4-2 8-2 12 0l3 11c-2 2-4 3-6 3l-1-2h-4l-1 2c-2 0-4-1-6-3z M8 13h.1 M16 13h.1 M8 16c3 2 5 2 8 0',
+  modManager: 'M4 4h16v16H4z M8 8h8v8H8z',
   supportPS: 'M12 20S4 15 4 9a4 4 0 0 1 8-2 4 4 0 0 1 8 2c0 6-8 11-8 11z',
 };
 export function HubIcon({id, color, size}: {id: string; color: string; size: number}) {

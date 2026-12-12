@@ -72,10 +72,10 @@ public final class CompatibilityPack {
             Set<String> names = new HashSet<>();
             for (Enumeration<? extends ZipEntry> entries = zip.entries(); entries.hasMoreElements();) {
                 String name = entries.nextElement().getName();
-                if (!Arrays.asList("provenance.json", "wallpaper-storage.bundle", "wallpaper-storage.dex", "primary.dex", "source.zip").contains(name) || !names.add(name))
+                if (!Arrays.asList("provenance.json", "wallpaper-storage.bundle", "wallpaper-storage.dex", "primary.dex", "extra.dex", "source.zip").contains(name) || !names.add(name))
                     throw new IOException("Invalid compatibility pack contents.");
             }
-            if (names.size() != 4 && names.size() != 5) throw new IOException("Compatibility pack is incomplete.");
+            if (names.size() < 4 || names.size() > 6) throw new IOException("Compatibility pack is incomplete.");
             ByteArrayOutputStream data = new ByteArrayOutputStream();
             try (InputStream in = zip.getInputStream(zip.getEntry("provenance.json"))) { ApkPatcher.copy(in, data, 16384); }
             JSONObject info = new JSONObject(data.toString(StandardCharsets.UTF_8.name()));
@@ -86,6 +86,7 @@ public final class CompatibilityPack {
                 throw new IOException("Compatibility pack does not match this APK.");
             List<String> files = new ArrayList<>(Arrays.asList("wallpaper-storage.bundle", "wallpaper-storage.dex", "source.zip"));
             if (names.contains("primary.dex")) files.add("primary.dex");
+            if (names.contains("extra.dex")) files.add("extra.dex");
             for (String name : files) {
                 if (!names.contains(name)) throw new IOException("Compatibility pack is incomplete.");
                 String expected = info.getJSONObject("files").getString(name);

@@ -14,11 +14,14 @@ public final class PatchHost {
         DexFile original = DexFileFactory.loadDexFile(new File(args[0]), Opcodes.forApi(26));
         DexFile loader = DexFileFactory.loadDexFile(new File(args[1]), Opcodes.forApi(26));
         List<ClassDef> classes = new ArrayList<>();
-        String host = "Lcom/pluralspace/app/MainApplication$reactNativeHost$1;";
+        Set<String> hosts = Set.of("Lcom/pluralspace/app/MainApplication$reactNativeHost$1;",
+            "Lcom/pluralstar/app/MainApplication$reactNativeHost$1;");
         boolean found = false;
         boolean packagesFound = false;
         for (ClassDef c : original.getClasses()) {
-            if (!c.getType().equals(host)) { classes.add(c); continue; }
+            if (!hosts.contains(c.getType())) { classes.add(c); continue; }
+            if (found) throw new IllegalStateException("Multiple React Native hosts found");
+            String host = c.getType();
             List<Method> methods = new ArrayList<>();
             for (Method m : c.getMethods()) {
                 if (m.getName().equals("getJSBundleFile")) throw new IllegalStateException("Unexpected existing bundle override");
@@ -53,7 +56,7 @@ public final class PatchHost {
         }
         if (!found) throw new IllegalStateException("Pinned React Native host was not found");
         if (!packagesFound) throw new IllegalStateException("Pinned React Native package list was not found");
-        classes.addAll(loader.getClasses());
+        if (args.length <= 3 || !args[3].equals("host-only")) classes.addAll(loader.getClasses());
         DexFileFactory.writeDexFile(args[2], new ImmutableDexFile(original.getOpcodes(), classes));
     }
 }

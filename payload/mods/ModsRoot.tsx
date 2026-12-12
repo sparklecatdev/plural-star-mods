@@ -8,7 +8,6 @@ import {nativeUnlockSupported} from './modOptions';
 import {recovery, recoverBeforeStart, restoreQueue, retryStoragePreparation} from './storageSnapshot';
 import {setToolsOpen, waitForStorageIdle} from './toolsState';
 import {updateChecker, confirmPatchLaunch} from './updateCheck';
-import {loadScripts, runScripts, useScriptState} from './sparkleScripts';
 
 function LaunchAnimation({onFinished}: {onFinished: () => void}) {
   const opacity = useRef(new Animated.Value(0)).current;
@@ -39,7 +38,6 @@ function LaunchAnimation({onFinished}: {onFinished: () => void}) {
 }
 
 export default function ModsRoot() {
-  const {wrappers} = useScriptState();
   const [ready, setReady] = useState(false);
   const [animationDone, setAnimationDone] = useState(false);
   const [error, setError] = useState('');
@@ -50,7 +48,6 @@ export default function ModsRoot() {
   const deviceAuth = useDeviceUnlock(nativeUnlockSupported && ready && gatePassword !== null && deviceUnlockEnabled, () => {
     setUnlockInput(''); setGatePassword(null); setError('');
   });
-  const scriptsOpened = useRef(false);
   const updateChecked = useRef(false);
   const finishAnimation = useCallback(() => setAnimationDone(true), []);
   const prepare = useCallback(async (retry = false) => {
@@ -72,12 +69,6 @@ export default function ModsRoot() {
     if (!ready || gatePassword !== null || error || updateChecked.current) return;
     updateChecked.current = true;
     void updateChecker.check(true);
-  }, [ready, gatePassword, error]);
-  useEffect(() => {
-    if (!ready || gatePassword !== null || error || scriptsOpened.current) return;
-    let stopped = false;
-    void loadScripts().then(() => { if (!stopped) { scriptsOpened.current = true; runScripts('open'); } }).catch(() => {});
-    return () => { stopped = true; };
   }, [ready, gatePassword, error]);
   useEffect(() => {
     if (!ready || error) return;
@@ -112,7 +103,6 @@ export default function ModsRoot() {
     // Recovery and queued restores finish before upstream singletons can start.
     const App = require('../../App').default;
     content = <App />;
-    for (let i = wrappers.length - 1; i >= 0; i--) content = React.createElement(wrappers[i].component, {key: `${wrappers[i].id}-${i}`, children: content});
   } else content = <View style={styles.center}><ActivityIndicator color="#E5B5FF" /></View>;
 
   return <View style={styles.root}>
