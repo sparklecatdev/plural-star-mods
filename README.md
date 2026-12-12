@@ -76,7 +76,9 @@ Other official versions need a published matching compatibility pack. Split APKs
 
 Android prevents a separate patcher from reading the official app's private storage. The first migration therefore uses Plural Star's existing export/import support. Standard exports may omit device identity and other local-only state; friend/device links may need to be set up again. Full storage snapshots become available inside the patched app.
 
-**Keep the patcher installed and do not clear its app data.** Its APK signing key lives in Android Keystore. Uninstalling/resetting the patcher loses that key, so future patched APKs cannot update an installation signed by the old key. Take a storage snapshot before changing patcher installations or signing keys. The v0.1.0 and v0.2.0 development APKs use different signing certificates. Moving from those previews to v0.3.0 requires backing up Plural Star first, then reinstalling the patcher. That resets its device signing key, so the modded Plural Star also needs a backed-up reinstall. Publisher-signed releases from v0.3.0 onward use a persistent certificate and support in-place patcher updates, preserving that device key.
+**Keep the patcher installed and do not clear its app data.** Its APK signing key lives in Android Keystore. Uninstalling/resetting the patcher loses that key, so future patched APKs cannot update an installation signed by the old key.
+
+**Moving from patcher v0.6.8 or older to v0.6.9:** The publisher signing key changed, so Android cannot install this patcher over the old one. First export and verify a complete Plural Star backup with media outside the app. Then uninstall the old patcher and install v0.6.9 manually. Prepare the app with the new patcher; after verifying the backup, uninstall the old patched Plural Star, install the prepared app, and import the backup. Reinstalling the patcher resets its device signing key, which makes this second reinstall necessary. Local-only state may need to be set up again. Keep the new patcher installed for future in-place updates.
 
 ## Updates
 

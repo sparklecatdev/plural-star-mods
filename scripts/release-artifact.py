@@ -78,7 +78,7 @@ def main():
     source = args.source_commit or command('git', 'rev-parse', 'HEAD', capture=True).strip()
     if args.action == 'sign':
         if not args.keystore.is_file() or not args.password_file.is_file():
-            raise RuntimeError('The original private publisher key is required. Do not replace it for an existing app.')
+            raise RuntimeError('The configured private publisher key is required. Changing it breaks existing app updates.')
         apk = args.apk or ROOT / 'app/build/outputs/apk/release/app-release-unsigned.apk'
         args.output.parent.mkdir(parents=True, exist_ok=True)
         command(sdk_tool('apksigner'), 'sign', '--ks', args.keystore, '--ks-key-alias', 'sparklecat-release',
