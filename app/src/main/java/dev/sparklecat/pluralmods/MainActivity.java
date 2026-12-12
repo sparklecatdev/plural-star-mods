@@ -61,7 +61,7 @@ public final class MainActivity extends Activity {
         text(content, "Get Plural Star with all mods included.", 16, MUTED, false);
 
         LinearLayout first = card("01", "Get Plural Star");
-        text(first, "Download the latest official release, choose an APK, or use the app already on your device. Matching patches are fetched automatically.", 15, MUTED, false);
+        text(first, "Updates use the latest official release. You can also choose an APK or use the installed app for the next build. Matching patches are fetched automatically.", 15, MUTED, false);
         button(first, "Download latest Plural Star", () -> work("Checking the latest release…", () -> {
             File download = updater.downloadOriginal(note -> updateUi(() -> status.setText(note)));
             try { importApk(new FileInputStream(download)); } finally { download.delete(); }
@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
         int lastPatch = getPreferences(0).getInt("last_patch_version", 0);
         if (source.exists() && lastPatch > 0 && lastPatch < BuildConfig.VERSION_CODE) {
             patch.setText("Update installed mods");
-            status.setText("New mods are available. Prepare and install them using your saved copy of Plural Star.");
+            status.setText("Prepare and install the latest Plural Star and mods.");
         }
         install = button(build, "Install prepared app", this::install);
         save = button(build, "Save patched APK", () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -341,12 +341,16 @@ public final class MainActivity extends Activity {
     }
     interface CheckedAction { void run() throws Exception; }
     private void importApk(InputStream input) throws Exception {
+        importApk(input, true);
+    }
+    private void importApk(InputStream input, boolean explicit) throws Exception {
         if (input == null) throw new IOException("Could not open the selected file.");
         File temporary = new File(getCacheDir(), "import.apk");
         try {
             try (InputStream in = input; OutputStream out = new FileOutputStream(temporary)) { ApkPatcher.copy(in, out, 160L * 1024 * 1024); }
             updater.compatibility(temporary, note -> updateUi(() -> status.setText(note)));
             java.nio.file.Files.move(temporary.toPath(), source.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            getPreferences(0).edit().putBoolean("source_explicit_pending", explicit).apply();
             output.delete();
             updateUi(() -> { selected.setText("Plural Star is ready · verified official copy"); status.setText("Tap Prepare and install to continue."); });
         } finally { temporary.delete(); }
@@ -403,6 +407,12 @@ public final class MainActivity extends Activity {
     private void build(boolean included) {
         final boolean useThemedIcon = themedIcon.isChecked();
         work("Checking patches…", () -> {
+            if (getPreferences(0).getInt("last_patch_version", 0) > 0 && !getPreferences(0).getBoolean("source_explicit_pending", false)) {
+                File download = updater.downloadOriginalIfChanged(source, note -> updateUi(() -> status.setText(note)));
+                if (download != null) {
+                    try { importApk(new FileInputStream(download), false); } finally { download.delete(); }
+                }
+            }
             CompatibilityPack matching = updater.compatibility(source, note -> updateUi(() -> status.setText(note)));
             org.json.JSONObject info = matching == null ? embeddedInfo() : matching.info;
             String version = info.getString("version");
@@ -439,7 +449,7 @@ public final class MainActivity extends Activity {
                 useThemedIcon ? ThemedIcon.create(this, source) : java.util.Collections.emptyMap(),
                 info.optBoolean("native_music", false),
                 SigningIdentity.load(), note -> updateUi(() -> status.setText(note)));
-            getPreferences(0).edit().putInt("last_patch_version", BuildConfig.VERSION_CODE).putString("prepared_patch", version).apply();
+            getPreferences(0).edit().putInt("last_patch_version", BuildConfig.VERSION_CODE).putBoolean("source_explicit_pending", false).putString("prepared_patch", version).apply();
             final String prepared = version;
             updateUi(() -> { patch.setText("Update installed mods"); patchStatus.setText("Prepared patches " + prepared + " · verified"); });
         }, this::install);

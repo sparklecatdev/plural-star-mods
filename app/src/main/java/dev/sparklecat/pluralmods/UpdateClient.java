@@ -20,7 +20,18 @@ public final class UpdateClient {
     public interface Progress { void update(String message); }
     public UpdateClient(Context context) { this.context = context.getApplicationContext(); }
     public File downloadOriginal(Progress progress) throws Exception {
-        CompatibilityPack.Asset release = CompatibilityPack.latestOriginal(readText(CompatibilityPack.LATEST_API, 1024 * 1024, true));
+        return downloadOriginal(latestOriginal(progress), progress);
+    }
+    public File downloadOriginalIfChanged(File existing, Progress progress) throws Exception {
+        CompatibilityPack.Asset release = latestOriginal(progress);
+        if (existing.isFile() && ApkPatcher.sha256(existing).equalsIgnoreCase(release.sha256)) return null;
+        return downloadOriginal(release, progress);
+    }
+    private CompatibilityPack.Asset latestOriginal(Progress progress) throws Exception {
+        progress.update("Checking the latest Plural Star release…");
+        return CompatibilityPack.latestOriginal(readText(CompatibilityPack.LATEST_API, 1024 * 1024, true));
+    }
+    private File downloadOriginal(CompatibilityPack.Asset release, Progress progress) throws Exception {
         File target = new File(context.getCacheDir(), "official-download.apk");
         try {
             progress.update("Downloading Plural Star " + release.version + "…");
