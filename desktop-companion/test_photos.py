@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image, PngImagePlugin
 
-from photos import PhotoPublisher, UPLOAD_URL, upload_context
+from photos import BACKUP_UPLOAD_URL, PhotoPublisher, UPLOAD_URL, upload_context
 
 
 class PhotoTests(unittest.TestCase):
@@ -76,7 +76,7 @@ class PhotoTests(unittest.TestCase):
             publisher.publish(self.photo)
         with self.assertRaises(ValueError):
             publisher.publish(self.photo)
-        opener.return_value.open.assert_called_once()
+        self.assertEqual(opener.return_value.open.call_count, 2)
         clock.return_value += 300
         self.response(opener, self.url)
         self.assertEqual(publisher.publish(self.photo), self.url)
@@ -112,7 +112,26 @@ class PhotoTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as retry:
                     publisher.publish(self.photo)
                 self.assertEqual(str(retry.exception), str(first.exception))
-                opener.return_value.open.assert_called_once()
+                self.assertEqual(opener.return_value.open.call_count, 2)
+
+    @mock.patch('photos.urllib.request.build_opener')
+    @mock.patch('photos.time.monotonic', return_value=100)
+    def test_fallback_upload_and_cache_expiration(self, clock, opener):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'https://litter.catbox.moe/abc123.png\n'
+        opener.return_value.open.side_effect = [urllib.error.URLError('unavailable'), response,
+                                                urllib.error.URLError('unavailable'), response]
+        publisher = PhotoPublisher()
+        self.assertEqual(publisher.publish(self.photo), 'https://litter.catbox.moe/abc123.png')
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, BACKUP_UPLOAD_URL)
+        self.assertIn(b'name="fileToUpload"', request.data)
+        self.assertIn(b'name="time"\r\n\r\n1h', request.data)
+        publisher.publish(self.photo)
+        self.assertEqual(opener.return_value.open.call_count, 2)
+        clock.return_value += 50 * 60
+        publisher.publish(self.photo)
+        self.assertEqual(opener.return_value.open.call_count, 4)
 
     @mock.patch('photos.urllib.request.build_opener')
     def test_host_rejection_and_invalid_json_are_reported_without_response_contents(self, opener):

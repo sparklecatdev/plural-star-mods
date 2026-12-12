@@ -337,7 +337,7 @@ def main():
     sync_enabled = threading.Event()
     game_settings = {'enabled': saved.get('pause_for_games') is True, 'names': saved.get('game_processes', '') if isinstance(saved.get('game_processes', ''), str) else ''}
     share_photos = threading.Event()
-    if saved.get('share_photos') is True:
+    if saved.get('share_photos') is True and saved.get('photo_hosts_consent') == 2:
         share_photos.set()
     state = {'stop': None, 'closing': False, 'tray': None, 'front': None, 'preview_update': None, 'settings_saved_at': 0}
     def icon_image(path):
@@ -442,7 +442,7 @@ def main():
             synced = export_settings() if sync_settings.get() else None
             apply_appearance()
             settings.set_autostart(autostart.get())
-            preferences = {'relay': relay.get(), 'remember': remember.get(), 'autostart': autostart.get(), 'close_mode': close_mode.get(), 'window_title': title.get().strip() or default_title, 'icon_path': icon_path.get(), 'sync_settings': sync_settings.get(), 'presence': dict(presence), 'share_photos': share_photos.is_set(), 'pause_for_games': game_settings['enabled'], 'game_processes': game_settings['names']}
+            preferences = {'relay': relay.get(), 'remember': remember.get(), 'autostart': autostart.get(), 'close_mode': close_mode.get(), 'window_title': title.get().strip() or default_title, 'icon_path': icon_path.get(), 'sync_settings': sync_settings.get(), 'presence': dict(presence), 'share_photos': share_photos.is_set(), 'photo_hosts_consent': 2 if share_photos.is_set() else 0, 'pause_for_games': game_settings['enabled'], 'game_processes': game_settings['names']}
             settings.save(preferences)
             saved.update(preferences)
             state['settings_saved_at'] = time.monotonic_ns()
@@ -504,9 +504,9 @@ def main():
         def confirm_photos():
             if allow_photos.get():
                 allowed = messagebox.askyesno('Share photos publicly?',
-                    'The companion will upload the first fronter\'s photo to Uguu when {avatar} is used in an image field. '
+                    'The companion will upload the first fronter\'s photo to Uguu, or Litterbox if Uguu fails, when {avatar} is used in an image field. '
                     'Photos leave your encrypted vault and become publicly accessible to anyone with the link. '
-                    'Links expire after 3 hours and renew automatically while needed. Others and Discord may keep copies. '
+                    'Links expire after 3 hours on Uguu or 1 hour on Litterbox and renew automatically while needed. Others and Discord may keep copies. '
                     'Disabling stops new uploads; existing uploads remain until they expire. '
                     'Names, pronouns and vault credentials are not uploaded to the photo host.\n\nEnable photo sharing on this computer?', parent=dialog)
                 allow_photos.set(allowed)
