@@ -56,10 +56,13 @@ def main():
         run('git', 'clean', '-fd', '--', 'src', 'scripts')
         wallpaper = 'wallpaper' in variant
         storage = 'storage' in variant
-        port_124 = commit == '394ea143c02d2757c891dda61b812c107da6267a'
+        port_124 = commit in (
+            '394ea143c02d2757c891dda61b812c107da6267a',  # 1.24.0
+            '8989238dc8d3b5c7ce7a2f6e033a7af917c33db0',  # 1.24.1
+        )
         wallpaper_patch = wallpaper or port_124
         if port_124:
-            run('git', 'apply', str(ROOT / 'payload/plural-star-1.24.0.patch'))
+            run('git', 'apply', '--3way', str(ROOT / 'payload/plural-star-1.24.0.patch'))
         else:
             if wallpaper_patch:
                 run('git', 'apply', str(ROOT / 'payload/wallpaper-pr-24.patch'))
