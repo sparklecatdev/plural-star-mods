@@ -29,7 +29,9 @@ public final class UpdateClient {
     }
     private CompatibilityPack.Asset latestOriginal(Progress progress) throws Exception {
         progress.update("Checking the latest Plural Star release…");
-        return CompatibilityPack.latestOriginal(readText(CompatibilityPack.LATEST_API, 1024 * 1024, true));
+        CompatibilityPack.Asset official = CompatibilityPack.latestOriginal(readText(CompatibilityPack.LATEST_API, 1024 * 1024, true));
+        CompatibilityPack.Asset compatible = CompatibilityPack.sourceBuiltOriginal(releases(), official.version);
+        return compatible == null ? official : compatible;
     }
     private File downloadOriginal(CompatibilityPack.Asset release, Progress progress) throws Exception {
         File target = new File(context.getCacheDir(), "official-download.apk");

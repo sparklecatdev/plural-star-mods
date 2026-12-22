@@ -51,6 +51,27 @@ public final class CompatibilityPack {
         if (result == null) throw new IOException("The latest official release has no verified standalone APK.");
         return result;
     }
+    static Asset sourceBuiltOriginal(String json, String upstreamVersion) throws Exception {
+        if (!upstreamVersion.matches("[0-9]+\\.[0-9]+\\.[0-9]+") || ReleaseVersion.parse(upstreamVersion) == null) throw new IOException("Invalid upstream version.");
+        JSONArray rows = new JSONArray(json);
+        Asset best = null;
+        ReleaseVersion bestPatch = null;
+        String prefix = "compat-v" + upstreamVersion + "-patches-v";
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null || !row.optString("tag_name").startsWith(prefix)) continue;
+            String patch = row.optString("tag_name").substring(prefix.length());
+            ReleaseVersion parsed = ReleaseVersion.parse(patch);
+            if (parsed == null) continue;
+            Asset candidate = asset(row, UpdatePolicy.REPO, "plural-star-" + upstreamVersion + "-source.apk", UpdatePolicy.MAX_APK, "", upstreamVersion);
+            if (candidate == null || asset(row, UpdatePolicy.REPO, "compat-" + candidate.sha256 + ".zip", MAX_BYTES, candidate.sha256, patch) == null) continue;
+            if (bestPatch == null || parsed.compareTo(bestPatch) > 0) {
+                best = candidate;
+                bestPatch = parsed;
+            }
+        }
+        return best;
+    }
     static Asset select(String json, String base) throws Exception {
         if (!base.matches("[0-9a-f]{64}")) throw new IOException("Invalid original APK checksum.");
         JSONArray rows = new JSONArray(json);

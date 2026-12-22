@@ -61,7 +61,7 @@ public final class MainActivity extends Activity {
         text(content, "Get Plural Star with all mods included.", 16, MUTED, false);
 
         LinearLayout first = card("01", "Get Plural Star");
-        text(first, "Updates use the latest official release. You can also choose an APK or use the installed app for the next build. Matching patches are fetched automatically.", 15, MUTED, false);
+        text(first, "Updates use the latest Plural Star release, rebuilt from source when needed to keep the same app ID. You can also choose an APK or use the installed app for the next build. Matching patches are fetched automatically.", 15, MUTED, false);
         button(first, "Download latest Plural Star", () -> work("Checking the latest release…", () -> {
             File download = updater.downloadOriginal(note -> updateUi(() -> status.setText(note)));
             try { importApk(new FileInputStream(download)); } finally { download.delete(); }
@@ -352,7 +352,7 @@ public final class MainActivity extends Activity {
             java.nio.file.Files.move(temporary.toPath(), source.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             getPreferences(0).edit().putBoolean("source_explicit_pending", explicit).apply();
             output.delete();
-            updateUi(() -> { selected.setText("Plural Star is ready · verified official copy"); status.setText("Tap Prepare and install to continue."); });
+            updateUi(() -> { selected.setText("Plural Star is ready · verified build"); status.setText("Tap Prepare and install to continue."); });
         } finally { temporary.delete(); }
     }
     private void useInstalled() {

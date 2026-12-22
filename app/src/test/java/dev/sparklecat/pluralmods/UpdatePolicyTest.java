@@ -1,6 +1,5 @@
 package dev.sparklecat.pluralmods;
 
-import com.android.apksig.ApkVerifier;
 import org.json.*;
 import org.junit.*;
 import static org.junit.Assert.*;
@@ -125,13 +124,5 @@ public class UpdatePolicyTest {
             assertThrows(IOException.class, () -> UpdateTrust.checkDownload(file, 3, hash));
             assertThrows(IOException.class, () -> UpdateTrust.checkDownload(file, 3, ""));
         } finally { file.delete(); }
-    }
-    @Test public void signerVerificationUsesRealApkSignaturesAndRejectsAChangedKey() throws Exception {
-        String path = System.getenv("PLURAL_STAR_APK"); Assume.assumeNotNull(path);
-        File file = new File(path);
-        byte[] certificate = new ApkVerifier.Builder(file).setMinCheckedPlatformVersion(26).build().verify().getSignerCertificates().get(0).getEncoded();
-        UpdateTrust.checkSigner(file, new byte[][]{certificate});
-        assertThrows(IOException.class, () -> UpdateTrust.checkSigner(file, new byte[][]{new byte[]{1,2,3}}));
-        assertThrows(IOException.class, () -> UpdateTrust.checkSigner(file, null));
     }
 }

@@ -1,1 +1,1 @@
-Fixes patcher, patch and compatibility update checks failing with "File exceeds the supported size limit" as the release history grows. Release information is now loaded in smaller pages, with nearby checks sharing the same results.
+Supports compatible source builds when the latest Plural Star release uses a different package ID, while keeping updates under the existing app identity.

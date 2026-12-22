@@ -470,6 +470,7 @@ export const GroupBrowsePane = (props: React.ComponentProps<typeof Classic>) =>
         'wallpaper_commit': '72aa97e443a313016d07c9dfec4f09a06edea304',
         'pluralkit_pr': 11, 'pluralkit_commit': 'c1bd5e2f7a5fbb7934733e331154307948424cb0', 'bundle_format': 'javascript',
         'version': release['version'], 'runtime': release['runtime'], 'native_music': not args.legacy_runtime,
+        'extra_dex': (destination / 'extra.dex').exists(),
         'bundles': {v: hashlib.sha256((destination / (v + '.bundle')).read_bytes()).hexdigest() for v in variants},
         'supported_apk_sha256': base['sha256']}, indent=2) + '\n')
 

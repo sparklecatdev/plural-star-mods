@@ -42,6 +42,17 @@ public class CompatibilityPackTest {
         JSONObject duplicate = original(); duplicate.getJSONArray("assets").put(duplicate.getJSONArray("assets").get(0));
         assertThrows(IOException.class, () -> CompatibilityPack.latestOriginal(duplicate.toString()));
     }
+    @Test public void sourceBuildRequiresAnExactPublishedMatchingPack() throws Exception {
+        String name = "plural-star-2.12.3-source.apk";
+        JSONObject valid = compat("0.4.4");
+        valid.getJSONArray("assets").put(row(UpdatePolicy.REPO, valid.getString("tag_name"), name).getJSONArray("assets").get(0));
+        assertEquals(BASE, CompatibilityPack.sourceBuiltOriginal(new JSONArray().put(valid).toString(), "2.12.3").sha256);
+        assertNull(CompatibilityPack.sourceBuiltOriginal(new JSONArray().put(valid).toString(), "2.12.4"));
+        JSONObject noPack = row(UpdatePolicy.REPO, valid.getString("tag_name"), name);
+        assertNull(CompatibilityPack.sourceBuiltOriginal(new JSONArray().put(noPack).toString(), "2.12.3"));
+        valid.put("draft", true);
+        assertNull(CompatibilityPack.sourceBuiltOriginal(new JSONArray().put(valid).toString(), "2.12.3"));
+    }
     @Test public void onlyExactVerifiedCompatibilityPacksAreSelected() throws Exception {
         String rows = new JSONArray().put(compat("0.4.4")).put(compat("0.10.0")).put(compat("0.5.0")).toString();
         assertEquals("0.10.0", CompatibilityPack.select(rows, BASE).version);

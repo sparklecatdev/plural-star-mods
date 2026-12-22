@@ -13,9 +13,11 @@ def load():
         raise ValueError('Invalid upstream version')
     if not re.fullmatch(r'[0-9a-f]{40}', base['commit']) or not re.fullmatch(r'[0-9a-f]{64}', base['sha256']):
         raise ValueError('Invalid upstream checksums')
-    if base['url'] != f"https://github.com/ByHanyou/Plural-Star/releases/download/v{base['version']}/app-release.apk":
-        raise ValueError('Invalid official APK URL')
     release = json.loads((ROOT / 'payload/release.json').read_text())
+    official = f"https://github.com/ByHanyou/Plural-Star/releases/download/v{base['version']}/app-release.apk"
+    source = f"https://github.com/sparklecatdev/plural-star-mods/releases/download/compat-v{base['version']}-patches-v{release['version']}/plural-star-{base['version']}-source.apk"
+    if base['url'] != (source if base.get('source_built') is True else official):
+        raise ValueError('Invalid APK URL')
     if base['sha256'] != pinned['sha256']:
         release['runtime'] = f"plural-star-{base['version']}-{base['sha256'][:12]}-mods-5"
     return base, release

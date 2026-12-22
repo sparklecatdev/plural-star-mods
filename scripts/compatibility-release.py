@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import urllib.request
 import zipfile
@@ -51,8 +52,13 @@ def resolve():
     # A published exact pack is immutable. Failed/draft publications are retried.
     releases = gh('repos/sparklecatdev/plural-star-mods/releases?per_page=100')
     existing = next((r for r in releases if r['tag_name'] == tag(base, release) and not r['draft']), None)
-    if existing and not any(a['name'] == f"compat-{base['sha256']}.zip" for a in existing['assets']):
-        raise ValueError('Official APK changed under an existing release tag; review compatibility')
+    if existing:
+        assets = {a['name']: a for a in existing['assets'] if a['state'] == 'uploaded'}
+        source = assets.get(f"plural-star-{base['version']}-source.apk", {})
+        digest = source.get('digest') or ''
+        source_pack = re.fullmatch(r'sha256:([0-9a-f]{64})', digest)
+        if f"compat-{base['sha256']}.zip" not in assets and not (source_pack and f"compat-{source_pack.group(1)}.zip" in assets):
+            raise ValueError('Published compatibility assets do not match; review compatibility')
     needed = existing is None
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
@@ -79,6 +85,62 @@ def resolve():
         temporary.unlink(missing_ok=True)
     print(f"Resolved Plural Star {base['version']} at {base['commit']}")
 
+def prepare_source():
+    base, release = load()
+    apk = pathlib.Path(os.environ.get('PLURAL_STAR_APK', str(WORK / 'latest-official.apk')))
+    if hashlib.sha256(apk.read_bytes()).hexdigest() != base['sha256']:
+        raise ValueError('Input APK checksum failed')
+    sdk = pathlib.Path(os.environ['ANDROID_HOME'])
+    def package(path):
+        output = subprocess.check_output([str(sdk / 'build-tools/36.0.0/aapt'), 'dump', 'badging', str(path)], text=True)
+        match = re.search(r"package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", output)
+        if not match:
+            raise ValueError('Cannot read APK package')
+        return match.groups()
+    original_package, original_code, original_version = package(apk)
+    badging = subprocess.check_output([str(sdk / 'build-tools/36.0.0/aapt'), 'dump', 'badging', str(apk)], text=True)
+    native = re.search(r"^native-code: (.+)$", badging, re.MULTILINE)
+    architectures = re.findall(r"'([a-zA-Z0-9_-]+)'", native.group(1)) if native else []
+    if not architectures:
+        raise ValueError('Cannot read upstream APK architectures')
+    if original_package == 'com.pluralspace.app':
+        return
+    source = WORK / 'upstream-source-apk'
+    if not (source / '.git').is_dir():
+        subprocess.run(['git', 'clone', 'https://github.com/ByHanyou/Plural-Star.git', str(source)], check=True)
+    subprocess.run(['git', 'fetch', 'origin', base['commit']], cwd=source, check=True)
+    subprocess.run(['git', 'checkout', '--force', '--detach', base['commit']], cwd=source, check=True)
+    subprocess.run(['git', 'reset', '--hard', base['commit']], cwd=source, check=True)
+    subprocess.run(['npm', 'ci', '--legacy-peer-deps', '--no-audit', '--no-fund'], cwd=source, check=True)
+    app = source / 'android/app/build.gradle'
+    content = app.read_text()
+    content, count = re.subn(r'signingConfig signingConfigs\.release', 'signingConfig null', content)
+    if count != 1:
+        raise ValueError('Cannot disable upstream release signing')
+    app.write_text(content)
+    # Upstream may target an SDK newer than the one available to our builder.
+    # The resulting APK and native patches still undergo the normal checks.
+    gradle = source / 'android/build.gradle'
+    content = gradle.read_text()
+    version = re.search(r'compileSdkVersion\s*=\s*([0-9]+)', content)
+    if version and not (sdk / f'platforms/android-{version.group(1)}').is_dir():
+        content = re.sub(r'(compileSdkVersion\s*=\s*)[0-9]+', r'\g<1>36', content, count=1)
+        content = re.sub(r'(buildToolsVersion\s+["\'])[^"\']+(["\'])', r'\g<1>36.0.0\2', content)
+        gradle.write_text(content)
+    subprocess.run(['bash', 'gradlew', 'assembleRelease', '-PreactNativeArchitectures=' + ','.join(architectures)], cwd=source / 'android', check=True)
+    built = source / 'android/app/build/outputs/apk/release/app-release-unsigned.apk'
+    if package(built) != ('com.pluralspace.app', original_code, original_version):
+        raise ValueError('Source build does not preserve package ID and upstream version')
+    built_badging = subprocess.check_output([str(sdk / 'build-tools/36.0.0/aapt'), 'dump', 'badging', str(built)], text=True)
+    built_native = re.search(r"^native-code: (.+)$", built_badging, re.MULTILINE)
+    if not built_native or set(re.findall(r"'([a-zA-Z0-9_-]+)'", built_native.group(1))) != set(architectures):
+        raise ValueError('Source build does not preserve upstream APK architectures')
+    shutil.copyfile(built, apk)
+    base.update(source_built=True, sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),
+                url=f"https://github.com/sparklecatdev/plural-star-mods/releases/download/{tag(base, release)}/plural-star-{base['version']}-source.apk")
+    CONFIG.write_text(json.dumps(base, indent=2) + '\n')
+    load()
+
 def stage():
     subprocess.run(["git", "diff", "--exit-code", "HEAD"], cwd=ROOT, check=True)
     base, release = load()
@@ -93,7 +155,7 @@ def stage():
     with zipfile.ZipFile(source, 'a', compression=zipfile.ZIP_DEFLATED) as zip_source:
         zip_source.writestr('compatibility-base.json', json.dumps(base, indent=2) + '\n')
     files = {name: (payloads / name).read_bytes() for name in ('wallpaper-storage.bundle', 'wallpaper-storage.dex', 'primary.dex')}
-    if base['commit'] == '394ea143c02d2757c891dda61b812c107da6267a':
+    if info.get('extra_dex'):
         files['extra.dex'] = (payloads / 'extra.dex').read_bytes()
     files['source.zip'] = source.getvalue()
     if any(not data or len(data) > (16 if name == 'source.zip' else 32) * 1024 * 1024 for name, data in files.items()):
@@ -116,6 +178,11 @@ def stage():
             raise ValueError('Bundle provenance checksum failed')
         (DEST / f"patches-{release['runtime']}-{variant}-{release['version']}.bundle").write_bytes(data)
     (DEST / 'provenance.json').write_text(json.dumps(info, indent=2) + '\n')
+    if base.get('source_built'):
+        apk = pathlib.Path(os.environ.get('PLURAL_STAR_APK', str(WORK / 'latest-official.apk')))
+        if hashlib.sha256(apk.read_bytes()).hexdigest() != base['sha256']:
+            raise ValueError('Source APK checksum failed')
+        shutil.copyfile(apk, DEST / f"plural-star-{base['version']}-source.apk")
 
 def publish():
     base, release = load()
@@ -127,13 +194,16 @@ def publish():
     if any(info[k] != v for k, v in {"source_commit": commit, "version": release["version"], "runtime": release["runtime"], "upstream": base["commit"], "supported_apk_sha256": base["sha256"]}.items()):
         raise ValueError("Restage compatibility assets from the current commit")
     expected = {"provenance.json", f"compat-{base['sha256']}.zip"} | {f"patches-{release['runtime']}-{variant}-{release['version']}.bundle" for variant in info["bundles"]}
+    if base.get('source_built'):
+        expected.add(f"plural-star-{base['version']}-source.apk")
     if {file.name for file in DEST.iterdir()} != expected:
         raise ValueError("Compatibility release assets are incomplete")
     existing = next((r for r in gh('repos/sparklecatdev/plural-star-mods/releases?per_page=100') if r['tag_name'] == name), None)
     if existing and not existing['draft']:
         raise ValueError('Never replace a published compatibility pack; increase the patch version')
     if not existing:
-        subprocess.run(['gh', 'release', 'create', name, '--draft', '--target', subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), '--title', f"Plural Star {base['version']} compatibility · patches {release['version']}", '--notes', 'Automatically built and checked against the official standalone release. Download matching patches through the patcher.'], cwd=ROOT, check=True)
+        notes = ('Built from the upstream release source with the existing app package ID.' if base.get('source_built') else 'Built and checked against the official standalone release.') + ' Download matching patches through the patcher.'
+        subprocess.run(['gh', 'release', 'create', name, '--draft', '--target', subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), '--title', f"Plural Star {base['version']} compatibility · patches {release['version']}", '--notes', notes], cwd=ROOT, check=True)
     else:
         subprocess.run(['gh', 'release', 'edit', name, '--target', commit], cwd=ROOT, check=True)
     subprocess.run(['gh', 'release', 'upload', name, '--clobber', *map(str, sorted(DEST.iterdir()))], cwd=ROOT, check=True)
@@ -147,6 +217,6 @@ def publish():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['resolve', 'stage', 'publish'])
+    parser.add_argument('action', choices=['resolve', 'prepare-source', 'stage', 'publish'])
     args = parser.parse_args()
-    {'resolve': resolve, 'stage': stage, 'publish': publish}[args.action]()
+    {'resolve': resolve, 'prepare-source': prepare_source, 'stage': stage, 'publish': publish}[args.action]()

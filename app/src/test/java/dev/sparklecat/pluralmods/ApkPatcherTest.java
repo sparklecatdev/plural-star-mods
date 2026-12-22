@@ -152,6 +152,10 @@ public class ApkPatcherTest {
                 Map.of(), true, signer, note -> {});
             ApkVerifier.Result verification = new ApkVerifier.Builder(output).setMinCheckedPlatformVersion(24).build().verify();
             assertTrue(verification.getErrors().toString(), verification.isVerified());
+            // A source build is unsigned until the patcher signs it on the device.
+            UpdateTrust.checkSigner(output, new byte[][]{keys.getCertificate("test").getEncoded()});
+            assertThrows(IOException.class, () -> UpdateTrust.checkSigner(output, new byte[][]{new byte[]{1,2,3}}));
+            assertThrows(IOException.class, () -> UpdateTrust.checkSigner(output, null));
             try (ZipFile before = new ZipFile(source); ZipFile after = new ZipFile(output)) {
                 Enumeration<? extends ZipEntry> entries = before.entries();
                 while (entries.hasMoreElements()) {

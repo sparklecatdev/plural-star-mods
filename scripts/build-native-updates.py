@@ -52,7 +52,16 @@ def main():
     run(str(java / 'jar'), '--create', '--file', str(hook / 'hook.jar'), '-C', str(hook), 'app/notifee/core/RestMode.class', '-C', str(hook), 'app/notifee/core/RestModeHook.class')
     run(str(sdk / 'build-tools/36.0.0/d8'), '--min-api', '26', '--lib', str(sdk / 'platforms/android-36/android.jar'),
         '--classpath', str(guava), '--output', str(hook), str(hook / 'hook.jar'))
-    host_in_primary = base['commit'] == '394ea143c02d2757c891dda61b812c107da6267a'
+    dexdump = sdk / 'build-tools/36.0.0/dexdump'
+    hosts = [f"Class descriptor  : 'L{package}/MainApplication$reactNativeHost$1;'".encode()
+             for package in ('com/pluralspace/app', 'com/pluralstar/app')]
+    dumps = [subprocess.check_output([str(dexdump), str(work / name)])
+             for name in ('original-primary.dex', 'original.dex')]
+    locations = [any(host in dump for host in hosts) for dump in dumps]
+    if locations.count(True) != 1:
+        raise ValueError('Cannot locate the React Native host in the expected DEX files')
+    host_in_primary = locations[0]
+    (ROOT / 'app/src/main/assets/payloads/extra.dex').unlink(missing_ok=True)
     primary = ROOT / 'app/src/main/assets/payloads/primary.dex'
     notification_output = work / 'notification-primary.dex' if host_in_primary else primary
     run(str(java / 'java'), '-cp', str(ROOT / 'native-tools/build/install/native-tools/lib/*'), 'dev.sparklecat.tools.PatchNotifications',

@@ -38,6 +38,9 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - uses: gradle/actions/setup-gradle@v4
         if: steps.latest.outputs.needed == 'true'
+      - name: Preserve the installed package identity
+        if: steps.latest.outputs.needed == 'true'
+        run: python3 scripts/compatibility-release.py prepare-source
       - name: Build and check current mods against latest upstream
         if: steps.latest.outputs.needed == 'true'
         run: python3 scripts/build-payloads.py

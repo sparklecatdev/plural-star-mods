@@ -42,7 +42,7 @@ For detailed guidance on implementing new features in this patcher, please see t
 
 The **patcher** is the Android app in `app/` (`dev.sparklecat.pluralmods`). It obtains a verified official Plural Star APK, replaces its React Native bundle and `classes2.dex`, signs the result with a key held in Android Keystore on that device, and offers the APK to Android's installer. It does not change Plural Star's package identity. The patcher's publisher key is separate from the per-device key used for patched APKs.
 
-For subsequent builds, the patcher checks the latest official release and downloads it when its digest differs from the saved APK. A manually selected APK or installed app is used for the next build instead. The downloaded APK must have a matching compatibility pack before it replaces the saved copy; an unavailable or unsupported latest release stops the update rather than silently using an older one.
+For subsequent builds, the patcher checks the latest official release and downloads it when its digest differs from the saved APK. When a published compatibility release contains a source-built APK for that same upstream version and an exact matching pack, the patcher selects that APK to preserve the installed package identity. A manually selected APK or installed app is used for the next build instead. The downloaded APK must have a matching compatibility pack before it replaces the saved copy; an unavailable or unsupported latest release stops the update rather than silently using an older one.
 
 The optional themed launcher icon is implemented by `ThemedIcon.java`: it reads the original adaptive icon's resource references and substitutes a compiled binary XML icon with an additional monochrome layer. `app/themed-icon-template.xml` is the editable source for `app/src/main/res/raw/themed_icon_template.bin`; compile it with Android `aapt2` using placeholder resources `@color/template_background` and `@mipmap/template_foreground`, assigned IDs `0x7f010000` and `0x7f020000` respectively. Preserve those IDs so the patcher can substitute the original resources. Test both launcher icon resources on an Android 13+ launcher with themed icons enabled.
 
@@ -173,6 +173,7 @@ Local compatibility sequence (authenticated `gh` required):
 python3 scripts/compatibility-release.py resolve
 export PLURAL_STAR_BASE="$PWD/.work/latest-base.json"
 export PLURAL_STAR_APK="$PWD/.work/latest-official.apk"
+python3 scripts/compatibility-release.py prepare-source
 python3 scripts/build-payloads.py
 # Commit the exact source before staging it.
 python3 scripts/compatibility-release.py stage
@@ -180,7 +181,7 @@ bash gradlew :native-tools:test testDebugUnitTest lintDebug lintRelease assemble
 python3 scripts/compatibility-release.py publish
 ```
 
-`resolve` can report that an exact pack already exists. Published compatibility packs are immutable. Staging requires a clean committed tree and records that commit in provenance. Do not ship an untested pack for a newer upstream APK just because its version string looks compatible.
+`resolve` can report that an exact pack already exists. `prepare-source` checks the official APK's package ID and, if necessary, builds its exact upstream commit with the existing package ID; it checks the version and records the source APK digest in the compatibility base. The source-built APK is published alongside its exact matching pack. If the required Android SDK is unavailable, the build uses the installed SDK 36 and must pass all compatibility checks. Published compatibility packs are immutable. Staging requires a clean committed tree and records that commit in provenance. Do not ship an untested pack for a newer upstream APK just because its version string looks compatible.
 
 Patcher releases require the persistent publisher key pinned by `release-signing.sha256`. The key changed in v0.6.9 after the previous key was lost; users of older releases must back up and reinstall both apps as described in the README. Preserve and securely back up the current key, and never commit a keystore or password. Changing the pin again breaks in-place upgrades and requires an explicit migration. With the key in ignored `.work/signing/release.p12` and `.work/signing/release-password.txt`, `python3 scripts/release-artifact.py sign` signs the clean commit's unsigned release APK and writes a verified `patcher.apk` plus public `manifest.json` to `.work/signed/`. The helper checks the certificate, package/version, ZIP alignment, complete embedded source, and source commit. A signed artifact can be rechecked with `scripts/release-artifact.py verify`.
 
