@@ -63,7 +63,7 @@ class CompanionTests(unittest.TestCase):
 
     def test_worker_sends_hosted_photo_and_preserves_text_on_upload_failure(self):
         original = [{'name': 'Alex', 'avatar': 'cloud:photo', 'photo': b'private photo'}]
-        hosted = [{**original[0], 'avatar': 'https://n.uguu.se/abcdefgh.png'}]
+        hosted = [{**original[0], 'avatar': 'https://sample-123.beacon.host/avatar.png'}]
         for result in (hosted, ValueError('Upload unavailable')):
             with self.subTest(result=result), mock.patch.object(companion, 'Cloud') as cloud, \
                     mock.patch.object(companion, 'Discord') as discord, \

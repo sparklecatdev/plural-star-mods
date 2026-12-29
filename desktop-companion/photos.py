@@ -15,8 +15,30 @@ import uuid
 
 from PIL import Image, PngImagePlugin
 
-UPLOAD_URL = 'https://uguu.se/upload'
-BACKUP_UPLOAD_URL = 'https://litterbox.catbox.moe/resources/internals/api.php'
+# Name, endpoint, direct image pattern, cache lifetime in hours.
+HOSTS = (
+    ('Beacon', 'https://beacon.host/v1/upload', r'https://[a-z0-9-]{3,63}\.beacon\.host/avatar\.png', 23),
+    ('Tmpfile', 'https://tmpfile.link/api/upload',
+     r'https://d\.tmpfile\.link/public/[0-9-]{10}/[a-f0-9-]{36}/avatar\.png', 6 * 24),
+    ('PixelVault', 'https://api.pixelvault.dev/v1/images',
+     r'https://img\.pixelvault\.dev/anonymous/anon_[a-zA-Z0-9_-]{6,64}\.png', 29 * 24),
+)
+
+
+def image_url(host, pattern, body):
+    if len(body) > 4096:
+        raise ValueError(f'{host} returned an oversized response.')
+    try:
+        result = json.loads(body)
+        if host == 'PixelVault':
+            url = result['data']['url'] if result['data']['temporary'] is True else None
+        else:
+            url = result['fileUrl' if host == 'Beacon' else 'downloadLink']
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError(f'{host} returned an invalid response.') from None
+    if not isinstance(url, str) or not re.fullmatch(pattern, url):
+        raise ValueError(f'{host} did not return a valid image link.')
+    return url
 
 
 def upload_context():
@@ -34,7 +56,7 @@ def upload_context():
     return context
 
 
-def upload_error(error, host='Uguu'):
+def upload_error(error, host):
     if isinstance(error, urllib.error.HTTPError):
         if error.code == 429:
             return f'{host} is rate limiting uploads (HTTP 429).'
@@ -102,50 +124,29 @@ class PhotoPublisher:
             info.add_text('Upload', uuid.uuid4().hex)
             image.save(encoded, format='PNG', pnginfo=info)
             opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=upload_context()))
+            opener.addheaders = [('User-Agent', 'Sparklecat-Discord-Companion')]
             errors = []
-            for host in ('uguu', 'litterbox'):
+            boundary = uuid.uuid4().hex
+            png = encoded.getvalue()
+            data = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="avatar.png"\r\n'
+                    'Content-Type: image/png\r\n\r\n').encode() + png + f'\r\n--{boundary}--\r\n'.encode()
+            for host, endpoint, pattern, hours in HOSTS:
                 try:
-                    boundary = uuid.uuid4().hex
-                    parts = []
-                    if host == 'litterbox':
-                        for name, value in (('reqtype', 'fileupload'), ('time', '1h')):
-                            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
-                    field = 'files[]' if host == 'uguu' else 'fileToUpload'
-                    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="avatar.png"\r\nContent-Type: image/png\r\n\r\n'.encode() + encoded.getvalue() + b'\r\n')
-                    parts.append(f'--{boundary}--\r\n'.encode())
-                    request = urllib.request.Request(UPLOAD_URL if host == 'uguu' else BACKUP_UPLOAD_URL, data=b''.join(parts), headers={
+                    request = urllib.request.Request(endpoint, data=data, headers={
                         'Content-Type': 'multipart/form-data; boundary=' + boundary,
-                        'User-Agent': 'Sparklecat-Discord-Companion'})
-                    with opener.open(request, timeout=20) as response:
-                        body = response.read(4097)
-                    if len(body) > 4096:
-                        raise ValueError('Photo host returned an oversized response.')
-                    if host == 'uguu':
-                        try:
-                            result = json.loads(body)
-                        except (ValueError, UnicodeError):
-                            raise ValueError('Uguu returned an invalid response.') from None
-                        if isinstance(result, dict) and result.get('success') is False:
-                            code = result.get('errorcode')
-                            detail = f' (code {code})' if type(code) is int else ''
-                            raise ValueError('Uguu rejected the photo' + detail + '.')
-                        files = result.get('files') if isinstance(result, dict) and result.get('success') is True else None
-                        url = files[0].get('url') if isinstance(files, list) and len(files) == 1 and isinstance(files[0], dict) else None
-                        valid = isinstance(url, str) and re.fullmatch(r'https://[a-z0-9-]+\.uguu\.se/[a-zA-Z0-9_-]{6,64}\.png', url)
-                    else:
-                        try:
-                            url = body.decode('ascii').strip()
-                        except UnicodeError:
-                            raise ValueError('Litterbox returned an invalid response.') from None
-                        valid = re.fullmatch(r'https://(?:files|litter)\.catbox\.moe/[a-zA-Z0-9_-]{1,64}\.png', url)
-                    if not valid:
-                        raise ValueError('Photo host did not return a valid image link.')
-                    self.cache[digest] = (url, now + (150 if host == 'uguu' else 50) * 60)
+                        'Accept': 'application/json'})
+                    with opener.open(request, timeout=10) as response:
+                        url = image_url(host, pattern, response.read(4097))
+                    # An upload can succeed even when its public link serves an error page.
+                    with opener.open(url, timeout=6) as response:
+                        if response.headers.get_content_type() != 'image/png' or response.read(len(png) + 1) != png:
+                            raise ValueError(f'{host} did not serve the uploaded PNG.')
+                    self.cache[digest] = (url, now + hours * 3600)
                     self.retry_after = 0
                     self.last_error = ''
                     return url
                 except (OSError, ValueError, http.client.HTTPException) as error:
-                    errors.append(upload_error(error, 'Uguu' if host == 'uguu' else 'Litterbox'))
+                    errors.append(upload_error(error, host))
             raise ValueError(' '.join(errors))
 
         except (OSError, ValueError, http.client.HTTPException) as error:

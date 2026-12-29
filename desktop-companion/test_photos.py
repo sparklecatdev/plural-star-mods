@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image, PngImagePlugin
 
-from photos import BACKUP_UPLOAD_URL, PhotoPublisher, UPLOAD_URL, upload_context
+from photos import HOSTS, PhotoPublisher, upload_context
 
 
 class PhotoTests(unittest.TestCase):
@@ -19,10 +19,28 @@ class PhotoTests(unittest.TestCase):
         info.add_text('Private', 'private original metadata')
         Image.new('RGB', (600, 300), 'blue').save(encoded, format='PNG', pnginfo=info)
         self.photo = encoded.getvalue()
-        self.url = 'https://n.uguu.se/abcdefgh.png'
+        self.url = 'https://sample-123.beacon.host/avatar.png'
 
-    def response(self, opener, value):
-        opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps({'success': True, 'files': [{'url': value}]}).encode()
+    def response(self, opener, value, fallback=0):
+        def serve(request, timeout):
+            response = mock.MagicMock()
+            result = response.__enter__.return_value
+            if isinstance(request, str):
+                result.headers.get_content_type.return_value = 'image/png'
+                result.read.return_value = self.png if request == value else b'wrong image'
+            else:
+                self.png = request.data.split(b'Content-Type: image/png\r\n\r\n')[1].rsplit(b'\r\n--', 1)[0]
+                if request.full_url == HOSTS[0][1]:
+                    body = {'fileUrl': self.url if fallback else value}
+                elif request.full_url == HOSTS[1][1]:
+                    if fallback == 2:
+                        raise urllib.error.URLError('unavailable')
+                    body = {'downloadLink': value}
+                else:
+                    body = {'data': {'url': value, 'temporary': True}}
+                result.read.return_value = json.dumps(body).encode()
+            return response
+        opener.return_value.open.side_effect = serve
 
     @mock.patch('photos.urllib.request.build_opener')
     @mock.patch('photos.time.monotonic')
@@ -31,11 +49,11 @@ class PhotoTests(unittest.TestCase):
         self.response(opener, self.url)
         publisher = PhotoPublisher()
         self.assertEqual(publisher.publish(self.photo), self.url)
-        request = opener.return_value.open.call_args.args[0]
-        self.assertEqual(request.full_url, UPLOAD_URL)
+        request = opener.return_value.open.call_args_list[-2].args[0]
+        self.assertEqual(request.full_url, HOSTS[0][1])
         self.assertEqual(request.get_method(), 'POST')
-        self.assertEqual(set(request.headers), {'Content-type', 'User-agent'})
-        self.assertIn(b'name="files[]"; filename="avatar.png"', request.data)
+        self.assertEqual(set(request.headers), {'Accept', 'Content-type'})
+        self.assertIn(b'name="file"; filename="avatar.png"', request.data)
         self.assertNotIn(b'private original metadata', request.data)
         raw = request.data.split(b'Content-Type: image/png\r\n\r\n')[1].rsplit(b'\r\n--', 1)[0]
         with Image.open(BytesIO(raw)) as photo:
@@ -43,11 +61,11 @@ class PhotoTests(unittest.TestCase):
             self.assertEqual(set(photo.info), {'Upload'})
             self.assertRegex(photo.info['Upload'], r'^[a-f0-9]{32}$')
         publisher.publish(self.photo)
-        opener.return_value.open.assert_called_once()
-        clock.return_value += 150 * 60
-        publisher.publish(self.photo)
         self.assertEqual(opener.return_value.open.call_count, 2)
-        renewed = opener.return_value.open.call_args.args[0].data.split(b'Content-Type: image/png\r\n\r\n')[1].rsplit(b'\r\n--', 1)[0]
+        clock.return_value += 23 * 3600
+        publisher.publish(self.photo)
+        self.assertEqual(opener.return_value.open.call_count, 4)
+        renewed = opener.return_value.open.call_args_list[-2].args[0].data.split(b'Content-Type: image/png\r\n\r\n')[1].rsplit(b'\r\n--', 1)[0]
         self.assertNotEqual(raw, renewed)
 
     def test_only_uploads_first_photo_after_local_consent_and_image_selection(self):
@@ -76,7 +94,7 @@ class PhotoTests(unittest.TestCase):
             publisher.publish(self.photo)
         with self.assertRaises(ValueError):
             publisher.publish(self.photo)
-        self.assertEqual(opener.return_value.open.call_count, 2)
+        self.assertEqual(opener.return_value.open.call_count, 3)
         clock.return_value += 300
         self.response(opener, self.url)
         self.assertEqual(publisher.publish(self.photo), self.url)
@@ -91,9 +109,9 @@ class PhotoTests(unittest.TestCase):
     @mock.patch('photos.time.monotonic', return_value=100)
     def test_failures_keep_specific_reason_during_backoff(self, clock, opener):
         cases = (
-            (urllib.error.HTTPError(UPLOAD_URL, 403, 'secret response', {}, None), 'HTTP 403'),
-            (urllib.error.HTTPError(UPLOAD_URL, 429, 'secret response', {}, None), 'HTTP 429'),
-            (urllib.error.HTTPError(UPLOAD_URL, 503, 'secret response', {}, None), 'HTTP 503'),
+            (urllib.error.HTTPError(HOSTS[0][1], 403, 'secret response', {}, None), 'HTTP 403'),
+            (urllib.error.HTTPError(HOSTS[0][1], 429, 'secret response', {}, None), 'HTTP 429'),
+            (urllib.error.HTTPError(HOSTS[0][1], 503, 'secret response', {}, None), 'HTTP 503'),
             (urllib.error.URLError(ssl.SSLCertVerificationError(1, 'secret response')), 'CA certificates'),
             (urllib.error.URLError(socket.gaierror(-2, 'secret response')), 'DNS'),
             (urllib.error.URLError(TimeoutError('secret response')), 'timed out'),
@@ -112,31 +130,34 @@ class PhotoTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as retry:
                     publisher.publish(self.photo)
                 self.assertEqual(str(retry.exception), str(first.exception))
-                self.assertEqual(opener.return_value.open.call_count, 2)
+                self.assertEqual(opener.return_value.open.call_count, 3)
 
     @mock.patch('photos.urllib.request.build_opener')
     @mock.patch('photos.time.monotonic', return_value=100)
     def test_fallback_upload_and_cache_expiration(self, clock, opener):
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = b'https://litter.catbox.moe/abc123.png\n'
-        opener.return_value.open.side_effect = [urllib.error.URLError('unavailable'), response,
-                                                urllib.error.URLError('unavailable'), response]
-        publisher = PhotoPublisher()
-        self.assertEqual(publisher.publish(self.photo), 'https://litter.catbox.moe/abc123.png')
-        request = opener.return_value.open.call_args.args[0]
-        self.assertEqual(request.full_url, BACKUP_UPLOAD_URL)
-        self.assertIn(b'name="fileToUpload"', request.data)
-        self.assertIn(b'name="time"\r\n\r\n1h', request.data)
-        publisher.publish(self.photo)
-        self.assertEqual(opener.return_value.open.call_count, 2)
-        clock.return_value += 50 * 60
-        publisher.publish(self.photo)
-        self.assertEqual(opener.return_value.open.call_count, 4)
+        urls = ('https://d.tmpfile.link/public/2026-12-29/b9ff3f27-c840-4451-a243-f64dc79f6d2c/avatar.png',
+                'https://img.pixelvault.dev/anonymous/anon_abcdef123.png')
+        for index, url in enumerate(urls, 1):
+            with self.subTest(url=url):
+                opener.reset_mock()
+                self.response(opener, url, index)
+                publisher = PhotoPublisher()
+                self.assertEqual(publisher.publish(self.photo), url)
+                calls = opener.return_value.open.call_args_list
+                self.assertEqual(calls[-2].args[0].full_url, HOSTS[index][1])
+                self.assertEqual(calls[-1].args[0], url)
+                count = len(calls)
+                clock.return_value += HOSTS[index][3] * 3600 - 1
+                self.assertEqual(publisher.publish(self.photo), url)
+                self.assertEqual(len(calls), count)
+                clock.return_value += 1
+                self.assertEqual(publisher.publish(self.photo), url)
+                self.assertEqual(len(calls), count * 2)
 
     @mock.patch('photos.urllib.request.build_opener')
     def test_host_rejection_and_invalid_json_are_reported_without_response_contents(self, opener):
         for body, expected in ((b'<html>secret response</html>', 'invalid response'),
-                               (b'{"success":false,"errorcode":123,"description":"secret response"}', 'code 123'),
+                               (b'{"success":false,"errorcode":123,"description":"secret response"}', 'invalid response'),
                                (b'x' * 4097, 'oversized response')):
             with self.subTest(expected=expected):
                 opener.return_value.open.return_value.__enter__.return_value.read.return_value = body
